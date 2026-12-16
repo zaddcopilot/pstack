@@ -10,6 +10,24 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export const DEFAULT_EXCLUDE_PATTERNS = [
+  ".DS_Store",
+  ".git",
+  "node_modules",
+  "__pycache__",
+  "*.pyc",
+  ".venv",
+  "venv",
+  ".env",
+  ".env.*",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  "credentials*",
+  "secrets*",
+];
+
 export function expandHome(inputPath) {
   if (!inputPath) return inputPath;
   if (inputPath === "~") return os.homedir();
@@ -33,14 +51,25 @@ export function loadConfig(configPath = path.join(__dirname, "config.json")) {
     configPath: absConfigPath,
     configDir,
     sourceDir: resolveConfigPath(configDir, raw.sourceDir || "~/.agents/skills"),
+    lockFile: resolveConfigPath(
+      configDir,
+      raw.lockFile || "~/.agents/.skill-lock.json"
+    ),
     manifestFile: resolveConfigPath(
       configDir,
       raw.manifestFile || "./skills-manifest.json"
+    ),
+    localSkillsDir: resolveConfigPath(
+      configDir,
+      raw.localSkillsDir || "./local-skills"
     ),
     stateFile: resolveConfigPath(
       configDir,
       raw.stateFile || "~/.config/skill-sync/state.json"
     ),
+    excludePatterns: Array.isArray(raw.excludePatterns)
+      ? raw.excludePatterns
+      : DEFAULT_EXCLUDE_PATTERNS,
     harnesses: (raw.harnesses || []).map((h) => ({
       ...h,
       targetDir: resolveConfigPath(configDir, h.targetDir),
@@ -67,10 +96,20 @@ export function saveState(stateFile, state) {
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2) + "\n", "utf8");
 }
 
+function wildcardToRegex(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+export function createExcludeMatcher(patterns = DEFAULT_EXCLUDE_PATTERNS) {
+  const regexes = patterns.map(wildcardToRegex);
+  return (entryName) => regexes.some((re) => re.test(entryName));
+}
+
 /**
  * Compute a deterministic content hash for a directory tree (dereferencing symlinks).
  */
-export function hashDirectory(dirPath) {
+export function hashDirectory(dirPath, isExcluded = (name) => name === ".DS_Store") {
   const hash = crypto.createHash("sha256");
 
   function walk(currentDir, relPrefix) {
@@ -79,7 +118,7 @@ export function hashDirectory(dirPath) {
       .sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
-      if (entry.name === ".DS_Store") continue;
+      if (isExcluded(entry.name)) continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 
@@ -87,7 +126,6 @@ export function hashDirectory(dirPath) {
       try {
         stat = fs.statSync(fullPath);
       } catch {
-        // Broken symlink
         hash.update(`B:${relPath}\0`);
         continue;
       }
@@ -176,15 +214,30 @@ export function isSymlinkIntoSource(targetPath, sourceDir) {
 }
 
 /**
- * Recursively copy a directory, dereferencing symlinks and skipping .DS_Store.
+ * Recursively copy a directory, dereferencing symlinks and skipping excluded names.
+ * Returns list of excluded relative paths encountered.
  */
-function copyDirClean(src, dest) {
+export function copyDirFiltered(
+  src,
+  dest,
+  isExcluded = (name) => name === ".DS_Store"
+) {
+  const excluded = [];
   fs.cpSync(src, dest, {
     recursive: true,
     dereference: true,
     force: true,
-    filter: (srcPath) => path.basename(srcPath) !== ".DS_Store",
+    filter: (srcPath) => {
+      if (srcPath === src) return true;
+      const name = path.basename(srcPath);
+      if (isExcluded(name)) {
+        excluded.push(path.relative(src, srcPath));
+        return false;
+      }
+      return true;
+    },
   });
+  return excluded;
 }
 
 export function syncHarness(harness, skills, sourceDir, state, options = {}) {
@@ -202,7 +255,10 @@ export function syncHarness(harness, skills, sourceDir, state, options = {}) {
     skippedUnmanaged: [],
   };
 
-  if (harness.mode === "ssot" || path.resolve(harness.targetDir) === path.resolve(sourceDir)) {
+  if (
+    harness.mode === "ssot" ||
+    path.resolve(harness.targetDir) === path.resolve(sourceDir)
+  ) {
     result.unchanged = skills.map((s) => s.name);
     return result;
   }
@@ -218,32 +274,33 @@ export function syncHarness(harness, skills, sourceDir, state, options = {}) {
 
   for (const skill of skills) {
     const destPath = path.join(harness.targetDir, skill.name);
-    const existsLstat = fs.existsSync(destPath)
-      ? fs.lstatSync(destPath)
-      : (() => {
-          try {
-            return fs.lstatSync(destPath); // handles broken symlinks
-          } catch {
-            return null;
-          }
-        })();
+    const existsLstat = (() => {
+      try {
+        return fs.lstatSync(destPath);
+      } catch {
+        return null;
+      }
+    })();
 
     const isSourceSymlink = isSymlinkIntoSource(destPath, sourceDir);
-    const isManaged = Object.prototype.hasOwnProperty.call(prevManaged, skill.name);
+    const isManaged = Object.prototype.hasOwnProperty.call(
+      prevManaged,
+      skill.name
+    );
 
     if (harness.mode === "copy") {
       const srcHash = hashDirectory(skill.sourcePath);
 
       if (!existsLstat) {
         if (!dryRun) {
-          copyDirClean(skill.sourcePath, destPath);
+          copyDirFiltered(skill.sourcePath, destPath);
         }
         nextManaged[skill.name] = { hash: srcHash, mode: "copy" };
         result.copied.push(skill.name);
       } else if (isSourceSymlink) {
         if (!dryRun) {
           fs.unlinkSync(destPath);
-          copyDirClean(skill.sourcePath, destPath);
+          copyDirFiltered(skill.sourcePath, destPath);
         }
         nextManaged[skill.name] = { hash: srcHash, mode: "copy" };
         result.replacedSymlink.push(skill.name);
@@ -256,7 +313,7 @@ export function syncHarness(harness, skills, sourceDir, state, options = {}) {
         } else {
           if (!dryRun) {
             fs.rmSync(destPath, { recursive: true, force: true });
-            copyDirClean(skill.sourcePath, destPath);
+            copyDirFiltered(skill.sourcePath, destPath);
           }
           nextManaged[skill.name] = { hash: srcHash, mode: "copy" };
           result.updated.push(skill.name);
@@ -303,7 +360,6 @@ export function syncHarness(harness, skills, sourceDir, state, options = {}) {
     }
   }
 
-  // Prune previously managed skills that are no longer in sourceDir
   if (prune) {
     for (const managedName of Object.keys(prevManaged)) {
       if (!sourceNames.has(managedName)) {
@@ -345,7 +401,10 @@ export function inspectHarnessStatus(harness, skills, sourceDir, state) {
     unmanagedLocal: [],
   };
 
-  if (harness.mode === "ssot" || path.resolve(harness.targetDir) === path.resolve(sourceDir)) {
+  if (
+    harness.mode === "ssot" ||
+    path.resolve(harness.targetDir) === path.resolve(sourceDir)
+  ) {
     status.synced = skills.map((s) => s.name);
     return status;
   }
@@ -408,25 +467,270 @@ export function inspectHarnessStatus(harness, skills, sourceDir, state) {
   return status;
 }
 
-export function recordManifestSource(manifestFile, source) {
-  let manifest = { sources: [] };
-  if (fs.existsSync(manifestFile)) {
-    try {
-      manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
-      if (!Array.isArray(manifest.sources)) manifest.sources = [];
-    } catch {
-      manifest = { sources: [] };
+export function loadLockFile(lockFile) {
+  if (!lockFile || !fs.existsSync(lockFile)) {
+    return { skills: {} };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+    return { skills: parsed.skills || {} };
+  } catch {
+    return { skills: {} };
+  }
+}
+
+export function loadManifest(manifestFile) {
+  if (!fs.existsSync(manifestFile)) {
+    return { version: 2, sources: [], localSkills: [] };
+  }
+  const parsed = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
+  return {
+    version: parsed.version || 2,
+    capturedAt: parsed.capturedAt || null,
+    sources: Array.isArray(parsed.sources) ? parsed.sources : [],
+    localSkills: Array.isArray(parsed.localSkills) ? parsed.localSkills : [],
+  };
+}
+
+/**
+ * Capture currently installed skills from sourceDir + lockFile:
+ * - Remote-sourced skills -> grouped by repo into manifestFile (only selected skills)
+ * - Unlisted local/private skills -> backed up into localSkillsDir (excluding secrets/caches)
+ */
+export function captureSkills(config, options = {}) {
+  const { dryRun = false } = options;
+  const skills = discoverSkills(config.sourceDir);
+  const lock = loadLockFile(config.lockFile);
+  const isExcluded = createExcludeMatcher(config.excludePatterns);
+
+  const bySource = new Map();
+  const localSkills = [];
+
+  for (const skill of skills) {
+    const lockEntry = lock.skills[skill.name];
+    if (lockEntry && lockEntry.source) {
+      if (!bySource.has(lockEntry.source)) {
+        bySource.set(lockEntry.source, {
+          source: lockEntry.source,
+          ...(lockEntry.sourceUrl ? { sourceUrl: lockEntry.sourceUrl } : {}),
+          skills: [],
+        });
+      }
+      bySource.get(lockEntry.source).skills.push(skill.name);
+    } else {
+      localSkills.push(skill);
     }
   }
-  const existing = manifest.sources.find((item) => item.source === source);
-  const now = new Date().toISOString();
-  if (existing) {
-    existing.updatedAt = now;
-  } else {
-    manifest.sources.push({ source, addedAt: now });
+
+  const sources = [...bySource.values()]
+    .map((entry) => ({
+      ...entry,
+      skills: [...entry.skills].sort((a, b) => a.localeCompare(b)),
+    }))
+    .sort((a, b) => a.source.localeCompare(b.source));
+
+  const localNames = localSkills
+    .map((s) => s.name)
+    .sort((a, b) => a.localeCompare(b));
+
+  const manifest = {
+    version: 2,
+    capturedAt: new Date().toISOString(),
+    sources,
+    localSkills: localNames,
+  };
+
+  const localBackup = {
+    copied: [],
+    updated: [],
+    unchanged: [],
+    pruned: [],
+    excludedFiles: {},
+  };
+
+  if (!dryRun) {
+    fs.mkdirSync(path.dirname(config.manifestFile), { recursive: true });
+    fs.writeFileSync(
+      config.manifestFile,
+      JSON.stringify(manifest, null, 2) + "\n",
+      "utf8"
+    );
+    fs.mkdirSync(config.localSkillsDir, { recursive: true });
   }
+
+  const localNameSet = new Set(localNames);
+
+  for (const skill of localSkills) {
+    const destPath = path.join(config.localSkillsDir, skill.name);
+    const srcHash = hashDirectory(skill.sourcePath, isExcluded);
+    const exists = fs.existsSync(destPath);
+
+    if (!exists) {
+      if (!dryRun) {
+        const excluded = copyDirFiltered(skill.sourcePath, destPath, isExcluded);
+        if (excluded.length) localBackup.excludedFiles[skill.name] = excluded;
+      }
+      localBackup.copied.push(skill.name);
+    } else {
+      const destHash = hashDirectory(destPath, isExcluded);
+      if (destHash === srcHash) {
+        localBackup.unchanged.push(skill.name);
+      } else {
+        if (!dryRun) {
+          fs.rmSync(destPath, { recursive: true, force: true });
+          const excluded = copyDirFiltered(skill.sourcePath, destPath, isExcluded);
+          if (excluded.length) localBackup.excludedFiles[skill.name] = excluded;
+        }
+        localBackup.updated.push(skill.name);
+      }
+    }
+  }
+
+  // Prune backed-up local skills that are no longer installed in sourceDir
+  if (fs.existsSync(config.localSkillsDir)) {
+    const existingBackups = fs
+      .readdirSync(config.localSkillsDir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of existingBackups) {
+      if (entry.name.startsWith(".")) continue;
+      if (!localNameSet.has(entry.name)) {
+        const full = path.join(config.localSkillsDir, entry.name);
+        if (!dryRun) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+        localBackup.pruned.push(entry.name);
+      }
+    }
+  }
+
+  return { manifest, localBackup };
+}
+
+/**
+ * Restore local private skills from localSkillsDir into sourceDir (~/.agents/skills).
+ */
+export function restoreLocalSkills(config, manifest, options = {}) {
+  const { dryRun = false } = options;
+  const result = {
+    restored: [],
+    updated: [],
+    unchanged: [],
+    missingBackup: [],
+  };
+
+  if (!dryRun) {
+    fs.mkdirSync(config.sourceDir, { recursive: true });
+  }
+
+  for (const name of manifest.localSkills || []) {
+    const backupPath = path.join(config.localSkillsDir, name);
+    if (!fs.existsSync(backupPath)) {
+      result.missingBackup.push(name);
+      continue;
+    }
+
+    const destPath = path.join(config.sourceDir, name);
+    const srcHash = hashDirectory(backupPath);
+    const existsLstat = (() => {
+      try {
+        return fs.lstatSync(destPath);
+      } catch {
+        return null;
+      }
+    })();
+
+    if (!existsLstat) {
+      if (!dryRun) {
+        copyDirFiltered(backupPath, destPath);
+      }
+      result.restored.push(name);
+    } else if (existsLstat.isDirectory()) {
+      const destHash = hashDirectory(destPath);
+      if (destHash === srcHash) {
+        result.unchanged.push(name);
+      } else {
+        if (!dryRun) {
+          fs.rmSync(destPath, { recursive: true, force: true });
+          copyDirFiltered(backupPath, destPath);
+        }
+        result.updated.push(name);
+      }
+    } else {
+      // Replace symlink or non-directory with real restored copy
+      if (!dryRun) {
+        fs.rmSync(destPath, { recursive: true, force: true });
+        copyDirFiltered(backupPath, destPath);
+      }
+      result.updated.push(name);
+    }
+  }
+
+  return result;
+}
+
+export function recordManifestSource(manifestFile, source) {
+  const manifest = loadManifest(manifestFile);
+  const existing = manifest.sources.find((item) => item.source === source);
+  if (!existing) {
+    manifest.sources.push({ source, skills: [] });
+    manifest.sources.sort((a, b) => a.source.localeCompare(b.source));
+  }
+  manifest.capturedAt = new Date().toISOString();
   fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
   fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+}
+
+function gitCommitAndPush(config) {
+  const repoRootProc = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: config.configDir,
+    encoding: "utf8",
+  });
+  if (repoRootProc.status !== 0) {
+    console.error("Failed to locate git repository root for --push.");
+    process.exitCode = 1;
+    return;
+  }
+  const repoRoot = repoRootProc.stdout.trim();
+  const pathsToAdd = [config.manifestFile];
+  if (fs.existsSync(config.localSkillsDir)) {
+    pathsToAdd.push(config.localSkillsDir);
+  }
+
+  const addProc = spawnSync("git", ["add", ...pathsToAdd], {
+    cwd: repoRoot,
+    stdio: "inherit",
+  });
+  if (addProc.status !== 0) {
+    process.exitCode = addProc.status || 1;
+    return;
+  }
+
+  const diffProc = spawnSync("git", ["diff", "--cached", "--quiet"], {
+    cwd: repoRoot,
+  });
+  if (diffProc.status === 0) {
+    console.log("Git: no manifest/local-skills changes to commit.");
+    return;
+  }
+
+  const commitProc = spawnSync(
+    "git",
+    ["commit", "-m", "chore(skill-sync): update manifest and local skills"],
+    { cwd: repoRoot, stdio: "inherit" }
+  );
+  if (commitProc.status !== 0) {
+    process.exitCode = commitProc.status || 1;
+    return;
+  }
+
+  const pushProc = spawnSync("git", ["push"], {
+    cwd: repoRoot,
+    stdio: "inherit",
+  });
+  if (pushProc.status !== 0) {
+    process.exitCode = pushProc.status || 1;
+  }
 }
 
 function parseCliArgs(argv) {
@@ -437,16 +741,20 @@ function parseCliArgs(argv) {
     dryRun: false,
     force: false,
     prune: true,
+    push: false,
+    skipRemote: false,
+    skipLocal: false,
     harness: null,
     configPath: path.join(__dirname, "config.json"),
     rest: [],
   };
 
   if (command === "add") {
-    // Pass everything after `add` straight to `npx skills add` except `--config`
     for (let i = 0; i < args.length; i++) {
       if (args[i] === "--config" && args[i + 1]) {
         options.configPath = args[++i];
+      } else if (args[i] === "--push") {
+        options.push = true;
       } else {
         options.rest.push(args[i]);
       }
@@ -462,6 +770,12 @@ function parseCliArgs(argv) {
       options.force = true;
     } else if (arg === "--no-prune") {
       options.prune = false;
+    } else if (arg === "--push") {
+      options.push = true;
+    } else if (arg === "--skip-remote") {
+      options.skipRemote = true;
+    } else if (arg === "--skip-local") {
+      options.skipLocal = true;
     } else if (arg === "--harness" && args[i + 1]) {
       options.harness = args[++i];
     } else if (arg === "--config" && args[i + 1]) {
@@ -477,22 +791,30 @@ function parseCliArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`skill-sync — 统一管理 ~/.agents/skills 并一键适配多 Harness (Antigravity / Codex / DeepSeek)
+  console.log(`skill-sync — 统一管理 ~/.agents/skills、跨机同步清单并一键适配多 Harness (Antigravity / Codex / DeepSeek)
 
 用法:
   skill-sync [sync] [--dry-run] [--force] [--no-prune] [--harness <name>] [--config <path>]
       将 ~/.agents/skills 中的 skill 同步到所有已启用的 Harness。
-      Antigravity 默认采用实体复制 (mode: copy)，自动把指向 ~/.agents/skills 的软链接替换为实体目录，
-      且不会覆盖或删除目标目录中非托管的独立 skill（如 find-skills）。
+      Antigravity 默认采用实体复制 (mode: copy)，自动把指向 ~/.agents/skills 的软链接替换为实体目录。
 
   skill-sync status [--harness <name>] [--config <path>]
       检查各 Harness 的同步状态（已同步 / 需替换的软链接 / 缺失 / 过期 / 本地独立 skill）。
 
-  skill-sync add <source> [npx skills add 额外参数...]
-      先调用 npx skills add <source> 安装 skill，完成后自动执行 sync，并记录到 skills-manifest.json。
+  skill-sync capture [--dry-run] [--push] [--config <path>]
+      自动读取 ~/.agents/.skill-lock.json 与 ~/.agents/skills/ 现状：
+      - 外部 repo 的 skill：按仓库记录精确选中的 skill 列表到 skills-manifest.json
+      - 本地私有 skill（不在 lockfile 中）：实体备份到 local-skills/（自动排除 .env/密钥/缓存）
+      传入 --push 可一键 git commit 并推送到当前远程分支。
 
-  skill-sync restore [--config <path>]
-      按 skills-manifest.json 依次重新安装所有记录过的 skill 源，并自动同步。
+  skill-sync add <source> [npx skills add 额外参数...] [--push]
+      交互式调用 npx skills add <source> 安装 skill，完成后自动执行 sync + capture。
+
+  skill-sync restore [--dry-run] [--skip-remote] [--skip-local] [--config <path>]
+      换电脑快速恢复：
+      - 外部 repo：逐个弹出 npx skills add 交互菜单（先提示上次选过哪些 skill），由你现场勾选
+      - 本地私有 skill：从 local-skills/ 直接还原到 ~/.agents/skills/
+      - 最后自动执行 sync 适配全部 Harness。
 
   skill-sync install-bin
       将本工具软链接到 ~/.local/bin/skill-sync，方便在任意目录直接运行。
@@ -589,14 +911,61 @@ function runStatusCommand(config, options) {
   }
 }
 
+function runCaptureCommand(config, options) {
+  if (options.dryRun) {
+    console.log("Mode: DRY RUN (no files will be modified)");
+  }
+  const { manifest, localBackup } = captureSkills(config, {
+    dryRun: options.dryRun,
+  });
+
+  console.log(`Manifest: ${config.manifestFile}`);
+  console.log(`Remote sources (${manifest.sources.length}):`);
+  for (const src of manifest.sources) {
+    console.log(`  - ${src.source} (${src.skills.length}): ${src.skills.join(", ")}`);
+  }
+
+  console.log(
+    `\nLocal private skills (${manifest.localSkills.length}) -> ${config.localSkillsDir}`
+  );
+  if (localBackup.copied.length) {
+    console.log(`  Backed up new (${localBackup.copied.length}): ${localBackup.copied.join(", ")}`);
+  }
+  if (localBackup.updated.length) {
+    console.log(`  Updated (${localBackup.updated.length}): ${localBackup.updated.join(", ")}`);
+  }
+  if (localBackup.pruned.length) {
+    console.log(`  Pruned removed (${localBackup.pruned.length}): ${localBackup.pruned.join(", ")}`);
+  }
+  console.log(`  Unchanged: ${localBackup.unchanged.length}`);
+
+  const excludedEntries = Object.entries(localBackup.excludedFiles);
+  if (excludedEntries.length) {
+    console.log("  Excluded sensitive/cache files:");
+    for (const [skillName, files] of excludedEntries) {
+      console.log(`    - ${skillName}: ${files.join(", ")}`);
+    }
+  }
+
+  if (options.dryRun) return;
+
+  if (options.push) {
+    console.log("\nCommitting and pushing manifest & local-skills...");
+    gitCommitAndPush(config);
+  } else {
+    console.log(
+      '\nTip: review with "git status" and commit/push, or re-run with --push.'
+    );
+  }
+}
+
 function runAddCommand(config, options) {
   if (options.rest.length === 0) {
-    console.error("Usage: skill-sync add <source> [extra npx skills add args...]");
+    console.error("Usage: skill-sync add <source> [extra npx skills add args...] [--push]");
     process.exitCode = 1;
     return;
   }
 
-  const source = options.rest[0];
   console.log(`Running: npx skills add ${options.rest.join(" ")}`);
   const proc = spawnSync("npx", ["skills", "add", ...options.rest], {
     stdio: "inherit",
@@ -608,10 +977,11 @@ function runAddCommand(config, options) {
     return;
   }
 
-  recordManifestSource(config.manifestFile, source);
-  console.log(`\nRecorded "${source}" in ${config.manifestFile}`);
-  console.log("Syncing skills to all enabled harnesses...\n");
+  console.log("\nSyncing skills to all enabled harnesses...\n");
   runSyncCommand(config, { ...options, dryRun: false, prune: true });
+
+  console.log("\nCapturing updated manifest & local skills...\n");
+  runCaptureCommand(config, { ...options, dryRun: false });
 }
 
 function runRestoreCommand(config, options) {
@@ -620,27 +990,74 @@ function runRestoreCommand(config, options) {
     process.exitCode = 1;
     return;
   }
-  const manifest = JSON.parse(fs.readFileSync(config.manifestFile, "utf8"));
-  const sources = manifest.sources || [];
-  if (sources.length === 0) {
-    console.log("Manifest has no sources to restore.");
-    return;
+
+  const manifest = loadManifest(config.manifestFile);
+  if (options.dryRun) {
+    console.log("Mode: DRY RUN (no files will be modified)");
   }
 
-  for (const item of sources) {
-    console.log(`\nRestoring: npx skills add ${item.source}`);
-    const proc = spawnSync("npx", ["skills", "add", item.source], {
-      stdio: "inherit",
-    });
-    if (proc.status !== 0) {
-      console.error(`Failed restoring ${item.source} (exit ${proc.status})`);
-      process.exitCode = proc.status || 1;
-      return;
+  // 1. Remote sources (interactive per repo)
+  if (!options.skipRemote) {
+    const sources = manifest.sources || [];
+    if (sources.length === 0) {
+      console.log("No remote sources in manifest.");
+    } else {
+      console.log(`Restoring ${sources.length} remote repo(s) interactively:\n`);
+      for (let i = 0; i < sources.length; i++) {
+        const item = sources[i];
+        const prevList =
+          Array.isArray(item.skills) && item.skills.length
+            ? item.skills.join(", ")
+            : "(no skill list recorded)";
+        console.log(`==> [${i + 1}/${sources.length}] ${item.source}`);
+        console.log(`    Previously selected: ${prevList}`);
+        if (options.dryRun) {
+          console.log(`    Would run: npx skills add ${item.source}\n`);
+          continue;
+        }
+        const proc = spawnSync("npx", ["skills", "add", item.source], {
+          stdio: "inherit",
+        });
+        if (proc.signal === "SIGINT") {
+          console.error("\nRestore interrupted by user.");
+          process.exitCode = 130;
+          return;
+        }
+        if (proc.status !== 0) {
+          console.error(
+            `npx skills add ${item.source} exited with code ${proc.status}`
+          );
+          process.exitCode = proc.status || 1;
+          return;
+        }
+        console.log("");
+      }
     }
   }
 
+  // 2. Local private skills
+  if (!options.skipLocal) {
+    const localRes = restoreLocalSkills(config, manifest, {
+      dryRun: options.dryRun,
+    });
+    console.log(`Local private skills -> ${config.sourceDir}`);
+    if (localRes.restored.length) {
+      console.log(`  Restored new (${localRes.restored.length}): ${localRes.restored.join(", ")}`);
+    }
+    if (localRes.updated.length) {
+      console.log(`  Updated (${localRes.updated.length}): ${localRes.updated.join(", ")}`);
+    }
+    if (localRes.missingBackup.length) {
+      console.log(
+        `  WARN Missing backup (${localRes.missingBackup.length}): ${localRes.missingBackup.join(", ")}`
+      );
+    }
+    console.log(`  Unchanged: ${localRes.unchanged.length}`);
+  }
+
+  // 3. Final harness sync
   console.log("\nSyncing skills to all enabled harnesses...\n");
-  runSyncCommand(config, { ...options, dryRun: false, prune: true });
+  runSyncCommand(config, { ...options, prune: true });
 }
 
 function runInstallBinCommand() {
@@ -676,6 +1093,8 @@ if (isMain) {
       runSyncCommand(config, options);
     } else if (command === "status") {
       runStatusCommand(config, options);
+    } else if (command === "capture") {
+      runCaptureCommand(config, options);
     } else if (command === "add") {
       runAddCommand(config, options);
     } else if (command === "restore") {

@@ -5,10 +5,14 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  DEFAULT_EXCLUDE_PATTERNS,
+  captureSkills,
   discoverSkills,
   inspectHarnessStatus,
+  loadManifest,
   loadState,
   recordManifestSource,
+  restoreLocalSkills,
   saveState,
   syncHarness,
 } from "./skill-sync.mjs";
@@ -37,44 +41,37 @@ test("replaces symlinks into sourceDir with real copies and preserves unmanaged 
   fs.mkdirSync(sourceDir, { recursive: true });
   fs.mkdirSync(targetDir, { recursive: true });
 
-  // Two skills in SSOT
   writeSkill(sourceDir, "in-your-own-words", "---\nname: in-your-own-words\n---\nRestate.", {
     "agents/openai.yaml": "policy:\n  allow_implicit_invocation: false\n",
   });
   writeSkill(sourceDir, "unslop", "---\nname: unslop\n---\nRemove slop.");
 
-  // Simulate npx skills add creating a relative symlink in ~/.gemini/config/skills
   const relTarget = path.relative(targetDir, path.join(sourceDir, "in-your-own-words"));
   fs.symlinkSync(relTarget, path.join(targetDir, "in-your-own-words"), "dir");
 
-  // Simulate an independent local skill in ~/.gemini/config/skills (like find-skills)
   writeSkill(targetDir, "find-skills", "---\nname: find-skills\n---\nLocal skill.");
 
   const harness = { name: "antigravity", targetDir, mode: "copy", enabled: true };
   const skills = discoverSkills(sourceDir);
   assert.equal(skills.length, 2);
 
-  // Status before sync should flag symlink and missing skill
   const state = loadState(stateFile);
   const before = inspectHarnessStatus(harness, skills, sourceDir, state);
   assert.deepEqual(before.symlinksToSource, ["in-your-own-words"]);
   assert.deepEqual(before.missing, ["unslop"]);
   assert.deepEqual(before.unmanagedLocal, ["find-skills"]);
 
-  // Dry run must not mutate disk
   const dryRes = syncHarness(harness, skills, sourceDir, state, { dryRun: true });
   assert.deepEqual(dryRes.replacedSymlink, ["in-your-own-words"]);
   assert.deepEqual(dryRes.copied, ["unslop"]);
   assert.equal(fs.lstatSync(path.join(targetDir, "in-your-own-words")).isSymbolicLink(), true);
   assert.equal(fs.existsSync(path.join(targetDir, "unslop")), false);
 
-  // Real sync
   const res = syncHarness(harness, skills, sourceDir, state, { dryRun: false });
   saveState(stateFile, state);
   assert.deepEqual(res.replacedSymlink, ["in-your-own-words"]);
   assert.deepEqual(res.copied, ["unslop"]);
 
-  // Verify real directory copy (not symlink) and nested files
   const syncedStat = fs.lstatSync(path.join(targetDir, "in-your-own-words"));
   assert.equal(syncedStat.isSymbolicLink(), false);
   assert.equal(syncedStat.isDirectory(), true);
@@ -83,20 +80,17 @@ test("replaces symlinks into sourceDir with real copies and preserves unmanaged 
     true
   );
 
-  // Unmanaged local skill untouched
   assert.equal(
     fs.readFileSync(path.join(targetDir, "find-skills", "SKILL.md"), "utf8"),
     "---\nname: find-skills\n---\nLocal skill."
   );
 
-  // Re-running sync is idempotent
   const reloadedState = loadState(stateFile);
   const res2 = syncHarness(harness, skills, sourceDir, reloadedState, { dryRun: false });
   assert.deepEqual(res2.unchanged, ["in-your-own-words", "unslop"]);
   assert.deepEqual(res2.updated, []);
   assert.deepEqual(res2.copied, []);
 
-  // Updating source skill triggers update; removing source skill prunes managed copy only
   fs.writeFileSync(
     path.join(sourceDir, "in-your-own-words", "SKILL.md"),
     "---\nname: in-your-own-words\n---\nUpdated.",
@@ -148,6 +142,130 @@ test("skips unmanaged local directory with same name unless --force is set", () 
     fs.readFileSync(path.join(targetDir, "custom-skill", "SKILL.md"), "utf8"),
     "From source"
   );
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("captureSkills splits remote lockfile sources and local private skills while excluding secrets", () => {
+  const root = makeTempDir();
+  const sourceDir = path.join(root, "agents-skills");
+  const cursorDir = path.join(root, "cursor-skills");
+  const lockFile = path.join(root, ".skill-lock.json");
+  const manifestFile = path.join(root, "skills-manifest.json");
+  const localSkillsDir = path.join(root, "local-skills");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(cursorDir, { recursive: true });
+
+  // Remote-sourced skills
+  writeSkill(sourceDir, "bro", "bro content");
+  writeSkill(sourceDir, "in-your-own-words", "iyow content");
+  writeSkill(sourceDir, "find-skills", "find-skills content");
+
+  // Local private skill (direct dir) with sensitive/cache files that must be excluded
+  writeSkill(sourceDir, "deep-research", "deep-research content", {
+    ".env": "API_KEY=secret",
+    ".env.local": "TOKEN=123",
+    "private.key": "key-data",
+    "credentials.json": "{}",
+    "__pycache__/mod.pyc": "bytecode",
+    "scripts/helper.py": "print('ok')\n",
+  });
+
+  // Local private skill via symlink (like a-share-daily-market-diary -> ~/.cursor/skills/...)
+  const cursorSkill = writeSkill(cursorDir, "a-share-diary", "diary content");
+  fs.symlinkSync(cursorSkill, path.join(sourceDir, "a-share-diary"), "dir");
+
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({
+      version: 3,
+      skills: {
+        bro: { source: "backnotprop/pstack", sourceUrl: "https://github.com/backnotprop/pstack.git" },
+        "in-your-own-words": { source: "backnotprop/pstack", sourceUrl: "https://github.com/backnotprop/pstack.git" },
+        "find-skills": { source: "vercel-labs/skills", sourceUrl: "https://github.com/vercel-labs/skills.git" },
+        "uninstalled-stale": { source: "someone/stale" },
+      },
+    }),
+    "utf8"
+  );
+
+  const config = {
+    sourceDir,
+    lockFile,
+    manifestFile,
+    localSkillsDir,
+    excludePatterns: DEFAULT_EXCLUDE_PATTERNS,
+  };
+
+  // Dry run should not create manifest or localSkillsDir
+  const dry = captureSkills(config, { dryRun: true });
+  assert.equal(fs.existsSync(manifestFile), false);
+  assert.equal(fs.existsSync(localSkillsDir), false);
+  assert.equal(dry.manifest.sources.length, 2);
+  assert.deepEqual(dry.manifest.localSkills, ["a-share-diary", "deep-research"]);
+
+  // Real capture
+  const { manifest, localBackup } = captureSkills(config, { dryRun: false });
+  assert.deepEqual(manifest.sources, [
+    {
+      source: "backnotprop/pstack",
+      sourceUrl: "https://github.com/backnotprop/pstack.git",
+      skills: ["bro", "in-your-own-words"],
+    },
+    {
+      source: "vercel-labs/skills",
+      sourceUrl: "https://github.com/vercel-labs/skills.git",
+      skills: ["find-skills"],
+    },
+  ]);
+  assert.deepEqual(manifest.localSkills, ["a-share-diary", "deep-research"]);
+  assert.deepEqual(localBackup.copied, ["a-share-diary", "deep-research"]);
+
+  // Symlinked local skill is backed up as real directory
+  assert.equal(fs.lstatSync(path.join(localSkillsDir, "a-share-diary")).isSymbolicLink(), false);
+  assert.equal(
+    fs.readFileSync(path.join(localSkillsDir, "a-share-diary", "SKILL.md"), "utf8"),
+    "diary content"
+  );
+
+  // Sensitive and cache files were excluded, safe script kept
+  assert.equal(fs.existsSync(path.join(localSkillsDir, "deep-research", ".env")), false);
+  assert.equal(fs.existsSync(path.join(localSkillsDir, "deep-research", ".env.local")), false);
+  assert.equal(fs.existsSync(path.join(localSkillsDir, "deep-research", "private.key")), false);
+  assert.equal(fs.existsSync(path.join(localSkillsDir, "deep-research", "credentials.json")), false);
+  assert.equal(fs.existsSync(path.join(localSkillsDir, "deep-research", "__pycache__")), false);
+  assert.equal(
+    fs.readFileSync(path.join(localSkillsDir, "deep-research", "scripts", "helper.py"), "utf8"),
+    "print('ok')\n"
+  );
+
+  // Restore local skills onto a fresh machine
+  const freshSourceDir = path.join(root, "fresh-agents-skills");
+  const loadedManifest = loadManifest(manifestFile);
+  const restoreRes = restoreLocalSkills(
+    { ...config, sourceDir: freshSourceDir },
+    loadedManifest,
+    { dryRun: false }
+  );
+  assert.deepEqual(restoreRes.restored, ["a-share-diary", "deep-research"]);
+  assert.equal(
+    fs.readFileSync(path.join(freshSourceDir, "a-share-diary", "SKILL.md"), "utf8"),
+    "diary content"
+  );
+
+  // Idempotent second restore
+  const restoreRes2 = restoreLocalSkills(
+    { ...config, sourceDir: freshSourceDir },
+    loadedManifest,
+    { dryRun: false }
+  );
+  assert.deepEqual(restoreRes2.unchanged, ["a-share-diary", "deep-research"]);
+
+  // Removing a local skill from sourceDir prunes it from localSkillsDir on next capture
+  fs.rmSync(path.join(sourceDir, "a-share-diary"));
+  const cap2 = captureSkills(config, { dryRun: false });
+  assert.deepEqual(cap2.localBackup.pruned, ["a-share-diary"]);
+  assert.equal(fs.existsSync(path.join(localSkillsDir, "a-share-diary")), false);
 
   fs.rmSync(root, { recursive: true, force: true });
 });

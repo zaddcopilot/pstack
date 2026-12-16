@@ -64,10 +64,14 @@ skill-sync status
 skill-sync sync --dry-run
 skill-sync sync
 
-# 4. 安装任意新 skill 并自动同步到全 Harness，同时记录到 skills-manifest.json
+# 4. 采集当前机器已安装的外部 skill 清单 + 备份本地私有 skill 到仓库（可选 --push 一键提交推送）
+skill-sync capture
+skill-sync capture --push
+
+# 5. 安装任意新 skill 并自动 sync + capture（可加 --push）
 skill-sync add <owner>/<repo>
 
-# 5. 换机/重装：按 skills-manifest.json 一键恢复全部 skill 并同步
+# 6. 换电脑恢复：逐个 repo 弹出交互菜单勾选（先提示上次选过的 skill）+ 还原本地私有 skill + 自动同步全 Harness
 skill-sync restore
 ```
 

@@ -1,7 +1,26 @@
 {
   "sourceDir": "~/.agents/skills",
+  "lockFile": "~/.agents/.skill-lock.json",
   "manifestFile": "./skills-manifest.json",
+  "localSkillsDir": "./local-skills",
   "stateFile": "~/.config/skill-sync/state.json",
+  "excludePatterns": [
+    ".DS_Store",
+    ".git",
+    "node_modules",
+    "__pycache__",
+    "*.pyc",
+    ".venv",
+    "venv",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "credentials*",
+    "secrets*"
+  ],
   "harnesses": [
     {
       "name": "antigravity",

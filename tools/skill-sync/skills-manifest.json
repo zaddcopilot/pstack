@@ -1,8 +1,27 @@
 {
+  "version": 2,
+  "capturedAt": "2026-12-16T13:33:39.385Z",
   "sources": [
     {
       "source": "backnotprop/pstack",
-      "addedAt": "2026-12-16T00:00:00.000Z"
+      "sourceUrl": "https://github.com/backnotprop/pstack.git",
+      "skills": [
+        "bro",
+        "in-your-own-words",
+        "reframe"
+      ]
+    },
+    {
+      "source": "vercel-labs/skills",
+      "sourceUrl": "https://github.com/vercel-labs/skills.git",
+      "skills": [
+        "find-skills"
+      ]
     }
+  ],
+  "localSkills": [
+    "a-share-daily-market-diary",
+    "deep-research",
+    "gemini-frontend-design"
   ]
 }
