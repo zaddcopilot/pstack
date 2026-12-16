@@ -1,0 +1,28 @@
+{
+  "sourceDir": "~/.agents/skills",
+  "manifestFile": "./skills-manifest.json",
+  "stateFile": "~/.config/skill-sync/state.json",
+  "harnesses": [
+    {
+      "name": "antigravity",
+      "description": "Google Antigravity (App / IDE / CLI) — uses real directory copies to avoid symlink boundary blocks",
+      "targetDir": "~/.gemini/config/skills",
+      "mode": "copy",
+      "enabled": true
+    },
+    {
+      "name": "codex",
+      "description": "OpenAI Codex / ChatGPT — reads ~/.agents/skills directly (SSOT)",
+      "targetDir": "~/.agents/skills",
+      "mode": "ssot",
+      "enabled": true
+    },
+    {
+      "name": "deepseek",
+      "description": "DeepSeek Harness — shares Codex convention (~/.agents/skills)",
+      "targetDir": "~/.agents/skills",
+      "mode": "ssot",
+      "enabled": true
+    }
+  ]
+}

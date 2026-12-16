@@ -47,6 +47,32 @@ agy plugin install https://github.com/backnotprop/pstack
 
 The [Antigravity adapter](./docs/harness/antigravity.md) maps pstack's Cursor names to Antigravity's tools, models and paths.
 
+### 多 Harness 统一管理与一键适配（Antigravity / Codex / DeepSeek）
+
+`npx skills add` 默认把 skill 装在 `~/.agents/skills/`，并在 `~/.gemini/config/skills/` 创建软链接。Codex / DeepSeek Harness 可直接使用，但在 Antigravity 中调用带 `disable-model-invocation: true` 的 skill（如 `/in-your-own-words`）时会因软链接指向 `~/.agents/skills/` 被系统保护边界拦截。
+
+使用本仓库自带的 [`tools/skill-sync`](./tools/skill-sync/README.md) 可将 `~/.agents/skills/` 作为唯一事实来源（SSOT），一键实体同步到 Antigravity 并适配多 Harness：
+
+```bash
+# 1. 可选：注册全局命令 skill-sync（软链接到 ~/.local/bin/skill-sync）
+node tools/skill-sync/skill-sync.mjs install-bin
+
+# 2. 查看各 Harness 同步状态（会标出指向 ~/.agents/skills 的风险软链接）
+skill-sync status
+
+# 3. 预览或执行一键同步（自动将 Antigravity 的软链接替换为实体副本，不影响独立本地 skill）
+skill-sync sync --dry-run
+skill-sync sync
+
+# 4. 安装任意新 skill 并自动同步到全 Harness，同时记录到 skills-manifest.json
+skill-sync add <owner>/<repo>
+
+# 5. 换机/重装：按 skills-manifest.json 一键恢复全部 skill 并同步
+skill-sync restore
+```
+
+如需新增其他 Harness 目标目录，编辑 [`tools/skill-sync/config.json`](./tools/skill-sync/config.json) 即可。完整文档见 [`tools/skill-sync/README.md`](./tools/skill-sync/README.md)。
+
 ## Skills
 
 Cursor's original README is [further down this page](#pstack).
