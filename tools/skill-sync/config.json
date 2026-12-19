@@ -4,6 +4,15 @@
   "manifestFile": "./skills-manifest.json",
   "localSkillsDir": "./local-skills",
   "stateFile": "~/.config/skill-sync/state.json",
+  "manualOnly": {
+    "enabled": true,
+    "exempt": [
+      "a-share-daily-market-diary",
+      "deep-research",
+      "find-skills",
+      "gemini-frontend-design"
+    ]
+  },
   "excludePatterns": [
     ".DS_Store",
     ".git",

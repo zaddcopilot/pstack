@@ -67,6 +67,10 @@ export function loadConfig(configPath = path.join(__dirname, "config.json")) {
       configDir,
       raw.stateFile || "~/.config/skill-sync/state.json"
     ),
+    manualOnly: {
+      enabled: raw.manualOnly?.enabled === true,
+      exempt: Array.isArray(raw.manualOnly?.exempt) ? raw.manualOnly.exempt : [],
+    },
     excludePatterns: Array.isArray(raw.excludePatterns)
       ? raw.excludePatterns
       : DEFAULT_EXCLUDE_PATTERNS,
@@ -238,6 +242,64 @@ export function copyDirFiltered(
     },
   });
   return excluded;
+}
+
+export function enforceManualOnlyInSource(skills, manualOnlyConfig, options = {}) {
+  const { dryRun = false } = options;
+  const patched = [];
+  if (!manualOnlyConfig?.enabled) return patched;
+
+  const exemptSet = new Set(manualOnlyConfig.exempt || []);
+  for (const skill of skills) {
+    if (exemptSet.has(skill.name)) continue;
+
+    const skillMd = path.join(skill.sourcePath, "SKILL.md");
+    let patchedMd = false;
+    if (fs.existsSync(skillMd)) {
+      let txt = fs.readFileSync(skillMd, "utf8");
+      if (txt.startsWith("---")) {
+        const idx = txt.indexOf("\n---", 3);
+        if (idx !== -1) {
+          let fm = txt.slice(0, idx);
+          const rest = txt.slice(idx);
+          let changed = false;
+          if (!fm.includes("disable-model-invocation:")) {
+            fm = `${fm}\ndisable-model-invocation: true`;
+            changed = true;
+          }
+          if (/^triggers:\s*\[[^\]]*\bmodel\b[^\]]*\]/m.test(fm)) {
+            fm = fm.replace(/^triggers:\s*\[[^\]]*\]/m, "triggers: [user]");
+            changed = true;
+          }
+          if (changed) {
+            if (!dryRun) {
+              fs.writeFileSync(skillMd, `${fm}${rest}`, "utf8");
+            }
+            patchedMd = true;
+          }
+        }
+      }
+    }
+
+    const yamlPath = path.join(skill.sourcePath, "agents", "openai.yaml");
+    let patchedYaml = false;
+    if (!fs.existsSync(yamlPath)) {
+      if (!dryRun) {
+        fs.mkdirSync(path.dirname(yamlPath), { recursive: true });
+        fs.writeFileSync(
+          yamlPath,
+          "policy:\n  allow_implicit_invocation: false\n",
+          "utf8"
+        );
+      }
+      patchedYaml = true;
+    }
+
+    if (patchedMd || patchedYaml) {
+      patched.push(skill.name);
+    }
+  }
+  return patched;
 }
 
 export function syncHarness(harness, skills, sourceDir, state, options = {}) {
@@ -742,6 +804,7 @@ function parseCliArgs(argv) {
     force: false,
     prune: true,
     push: false,
+    exact: false,
     skipRemote: false,
     skipLocal: false,
     harness: null,
@@ -772,6 +835,8 @@ function parseCliArgs(argv) {
       options.prune = false;
     } else if (arg === "--push") {
       options.push = true;
+    } else if (arg === "--exact") {
+      options.exact = true;
     } else if (arg === "--skip-remote") {
       options.skipRemote = true;
     } else if (arg === "--skip-local") {
@@ -810,11 +875,12 @@ function printHelp() {
   skill-sync add <source> [npx skills add 额外参数...] [--push]
       交互式调用 npx skills add <source> 安装 skill，完成后自动执行 sync + capture。
 
-  skill-sync restore [--dry-run] [--skip-remote] [--skip-local] [--config <path>]
+  skill-sync restore [--exact] [--dry-run] [--skip-remote] [--skip-local] [--config <path>]
       换电脑快速恢复：
-      - 外部 repo：逐个弹出 npx skills add 交互菜单（先提示上次选过哪些 skill），由你现场勾选
+      - 默认交互式：外部 repo 逐个弹出 npx skills add 交互菜单（先提示上次选过哪些 skill），由你现场勾选
+      - 传入 --exact：非交互精确恢复 manifest 中记录的全部外部 skill（适合直接让 AI/脚本一键对齐）
       - 本地私有 skill：从 local-skills/ 直接还原到 ~/.agents/skills/
-      - 最后自动执行 sync 适配全部 Harness。
+      - 最后自动执行 sync（含防自动加载规则校验）适配全部 Harness。
 
   skill-sync install-bin
       将本工具软链接到 ~/.local/bin/skill-sync，方便在任意目录直接运行。
@@ -828,6 +894,15 @@ function runSyncCommand(config, options) {
   console.log(`Source (SSOT): ${config.sourceDir} (${skills.length} skills)`);
   if (options.dryRun) {
     console.log("Mode: DRY RUN (no files will be modified)");
+  }
+
+  const patchedManual = enforceManualOnlyInSource(skills, config.manualOnly, {
+    dryRun: options.dryRun,
+  });
+  if (patchedManual.length) {
+    console.log(
+      `Enforced manual-only invocation (${patchedManual.length}): ${patchedManual.join(", ")}`
+    );
   }
 
   const targets = config.harnesses.filter(
@@ -1002,20 +1077,37 @@ function runRestoreCommand(config, options) {
     if (sources.length === 0) {
       console.log("No remote sources in manifest.");
     } else {
-      console.log(`Restoring ${sources.length} remote repo(s) interactively:\n`);
+      console.log(
+        `Restoring ${sources.length} remote repo(s) (${options.exact ? "non-interactive exact" : "interactive"}):\n`
+      );
       for (let i = 0; i < sources.length; i++) {
         const item = sources[i];
-        const prevList =
-          Array.isArray(item.skills) && item.skills.length
-            ? item.skills.join(", ")
-            : "(no skill list recorded)";
+        const skillList = Array.isArray(item.skills) ? item.skills : [];
+        const prevList = skillList.length
+          ? skillList.join(", ")
+          : "(no skill list recorded)";
         console.log(`==> [${i + 1}/${sources.length}] ${item.source}`);
-        console.log(`    Previously selected: ${prevList}`);
+        console.log(`    Selected skills (${skillList.length}): ${prevList}`);
+
+        const cliArgs = options.exact
+          ? [
+              "-y",
+              "skills",
+              "add",
+              item.source,
+              "-g",
+              "-a",
+              "codex",
+              ...(skillList.length ? ["-s", ...skillList] : ["-s", "*"]),
+              "-y",
+            ]
+          : ["skills", "add", item.source];
+
         if (options.dryRun) {
-          console.log(`    Would run: npx skills add ${item.source}\n`);
+          console.log(`    Would run: npx ${cliArgs.join(" ")}\n`);
           continue;
         }
-        const proc = spawnSync("npx", ["skills", "add", item.source], {
+        const proc = spawnSync("npx", cliArgs, {
           stdio: "inherit",
         });
         if (proc.signal === "SIGINT") {

@@ -8,6 +8,7 @@ import {
   DEFAULT_EXCLUDE_PATTERNS,
   captureSkills,
   discoverSkills,
+  enforceManualOnlyInSource,
   inspectHarnessStatus,
   loadManifest,
   loadState,
@@ -266,6 +267,41 @@ test("captureSkills splits remote lockfile sources and local private skills whil
   const cap2 = captureSkills(config, { dryRun: false });
   assert.deepEqual(cap2.localBackup.pruned, ["a-share-diary"]);
   assert.equal(fs.existsSync(path.join(localSkillsDir, "a-share-diary")), false);
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("enforceManualOnlyInSource patches missing flags and tightens triggers while respecting exempt", () => {
+  const root = makeTempDir();
+  const sourceDir = path.join(root, "agents-skills");
+  fs.mkdirSync(sourceDir, { recursive: true });
+
+  writeSkill(
+    sourceDir,
+    "external-skill",
+    "---\nname: external-skill\ndescription: test\ntriggers: [user, model]\n---\nBody"
+  );
+  writeSkill(
+    sourceDir,
+    "exempt-skill",
+    "---\nname: exempt-skill\ndescription: test\n---\nBody"
+  );
+
+  const skills = discoverSkills(sourceDir);
+  const patched = enforceManualOnlyInSource(skills, {
+    enabled: true,
+    exempt: ["exempt-skill"],
+  });
+  assert.deepEqual(patched, ["external-skill"]);
+
+  const md = fs.readFileSync(path.join(sourceDir, "external-skill", "SKILL.md"), "utf8");
+  assert.equal(md.includes("disable-model-invocation: true"), true);
+  assert.equal(md.includes("triggers: [user]"), true);
+  assert.equal(fs.existsSync(path.join(sourceDir, "external-skill", "agents", "openai.yaml")), true);
+
+  const exemptMd = fs.readFileSync(path.join(sourceDir, "exempt-skill", "SKILL.md"), "utf8");
+  assert.equal(exemptMd.includes("disable-model-invocation"), false);
+  assert.equal(fs.existsSync(path.join(sourceDir, "exempt-skill", "agents", "openai.yaml")), false);
 
   fs.rmSync(root, { recursive: true, force: true });
 });
