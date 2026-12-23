@@ -32,6 +32,9 @@ disable-model-invocation: true
 5. **优雅降级（不因缺少某个子 skill 卡住）**：
    - 按需读取当前 Harness 的子 skill 文件（Antigravity 读 `~/.gemini/config/skills/<name>/SKILL.md`，Codex / DeepSeek 读 `~/.agents/skills/<name>/SKILL.md`）。
    - 若某个子 skill 未安装，提示一句名称后直接按本文件核心要点继续执行。
+6. **创建 MR / PR 前的多 Commit 合并确认**：
+   - 当用户要求创建 MR / PR 时，先检查当前分支相对目标基准分支的 commit 数量。
+   - 若超过 1 个 commit，先向用户确认是否要将多个 commit squash 合并为 1 个干净的 commit，待用户确认后再执行合并或创建 MR / PR。
 
 ---
 

@@ -47,20 +47,20 @@ agy plugin install https://github.com/backnotprop/pstack
 
 The [Antigravity adapter](./docs/harness/antigravity.md) maps pstack's Cursor names to Antigravity's tools, models and paths.
 
-### 多 Harness 统一管理与一键适配（Antigravity / Codex / DeepSeek）
+### 多 Harness 统一管理与一键适配（Antigravity / Codex / DeepSeek / Claude Code / Cursor）
 
-`npx skills add` 默认把 skill 装在 `~/.agents/skills/`，并在 `~/.gemini/config/skills/` 创建软链接。Codex / DeepSeek Harness 可直接使用，但在 Antigravity 中调用带 `disable-model-invocation: true` 的 skill（如 `/in-your-own-words`）时会因软链接指向 `~/.agents/skills/` 被系统保护边界拦截。
+`npx skills add` 默认把 skill 装在 `~/.agents/skills/`，并在 `~/.gemini/config/skills/` 创建软链接。但在 Antigravity 中调用带 `disable-model-invocation: true` 的 skill（如 `/in-your-own-words`）时会因软链接指向 `~/.agents/skills/` 被系统保护边界拦截。
 
-使用本仓库自带的 [`tools/skill-sync`](./tools/skill-sync/README.md) 可将 `~/.agents/skills/` 作为唯一事实来源（SSOT），一键实体同步到 Antigravity 并适配多 Harness：
+使用本仓库自带的 [`tools/skill-sync`](./tools/skill-sync/README.md) 可将 **Antigravity（`~/.gemini/config/skills/`）作为唯一实体来源（SSOT）**，其余 Harness（`~/.agents/skills`、`~/.claude/skills`、`~/.cursor/skills`）统一通过相对软链接指向它：
 
 ```bash
 # 1. 可选：注册全局命令 skill-sync（软链接到 ~/.local/bin/skill-sync）
 node tools/skill-sync/skill-sync.mjs install-bin
 
-# 2. 查看各 Harness 同步状态（会标出指向 ~/.agents/skills 的风险软链接）
+# 2. 查看 SSOT 与各 Harness 同步状态（会标出 SSOT 内待转实体的软链接）
 skill-sync status
 
-# 3. 预览或执行一键同步（自动将 Antigravity 的软链接替换为实体副本，不影响独立本地 skill）
+# 3. 预览或执行一键同步（自动将 AGY 中的软链接转为实体，并向其他 Harness 建立相对软链接）
 skill-sync sync --dry-run
 skill-sync sync
 
@@ -71,7 +71,7 @@ skill-sync capture --push
 # 5. 安装任意新 skill 并自动 sync + capture（可加 --push）
 skill-sync add <owner>/<repo>
 
-# 6. 换电脑恢复：逐个 repo 弹出交互菜单勾选（先提示上次选过的 skill）+ 还原本地私有 skill + 自动同步全 Harness
+# 6. 换电脑恢复：逐个 repo 弹出交互菜单勾选（先提示上次选过的 skill）+ 还原本地私有 skill 到 AGY + 自动软链接到全 Harness
 skill-sync restore
 ```
 

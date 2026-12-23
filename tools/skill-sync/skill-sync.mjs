@@ -50,7 +50,10 @@ export function loadConfig(configPath = path.join(__dirname, "config.json")) {
   return {
     configPath: absConfigPath,
     configDir,
-    sourceDir: resolveConfigPath(configDir, raw.sourceDir || "~/.agents/skills"),
+    sourceDir: resolveConfigPath(
+      configDir,
+      raw.sourceDir || "~/.gemini/config/skills"
+    ),
     lockFile: resolveConfigPath(
       configDir,
       raw.lockFile || "~/.agents/.skill-lock.json"
@@ -302,8 +305,99 @@ export function enforceManualOnlyInSource(skills, manualOnlyConfig, options = {}
   return patched;
 }
 
+/**
+ * Find symlinks inside sourceDir that point to external skill directories.
+ */
+export function findSourceSymlinks(sourceDir) {
+  if (!fs.existsSync(sourceDir)) {
+    return [];
+  }
+  const entries = fs
+    .readdirSync(sourceDir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const found = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    const linkPath = path.join(sourceDir, entry.name);
+    let lstat;
+    try {
+      lstat = fs.lstatSync(linkPath);
+    } catch {
+      continue;
+    }
+    if (!lstat.isSymbolicLink()) continue;
+
+    let resolvedTarget;
+    try {
+      resolvedTarget = fs.realpathSync(linkPath);
+      if (!fs.statSync(resolvedTarget).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+
+    if (fs.existsSync(path.join(resolvedTarget, "SKILL.md"))) {
+      found.push({
+        name: entry.name,
+        linkPath,
+        resolvedTarget,
+      });
+    }
+  }
+  return found;
+}
+
+/**
+ * Materialize any symlinked skills inside sourceDir into real physical directories.
+ * Useful after `npx skills add`, which creates symlinks in ~/.gemini/config/skills pointing to ~/.agents/skills.
+ */
+export function materializeSourceSymlinks(sourceDir, options = {}) {
+  const { dryRun = false } = options;
+  const symlinks = findSourceSymlinks(sourceDir);
+  const materialized = [];
+
+  for (const item of symlinks) {
+    if (!dryRun) {
+      const tmpDir = path.join(
+        sourceDir,
+        `.skill-sync-tmp-${item.name}-${process.pid}-${Date.now()}`
+      );
+      try {
+        copyDirFiltered(item.resolvedTarget, tmpDir);
+        fs.unlinkSync(item.linkPath);
+        fs.renameSync(tmpDir, item.linkPath);
+      } catch (err) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        throw err;
+      }
+    }
+    materialized.push({
+      name: item.name,
+      previousTarget: item.resolvedTarget,
+    });
+  }
+
+  return { materialized };
+}
+
+export function canonicalPath(inputPath) {
+  const abs = path.resolve(inputPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent === abs) return abs;
+    return path.join(canonicalPath(parent), path.basename(abs));
+  }
+}
+
 export function syncHarness(harness, skills, sourceDir, state, options = {}) {
-  const { dryRun = false, force = false, prune = true } = options;
+  const {
+    dryRun = false,
+    force = false,
+    prune = true,
+    replacePaths = new Set(),
+  } = options;
   const result = {
     harness: harness.name,
     mode: harness.mode,
@@ -384,37 +478,46 @@ export function syncHarness(harness, skills, sourceDir, state, options = {}) {
         result.skippedUnmanaged.push(skill.name);
       }
     } else if (harness.mode === "symlink") {
+      const canonicalTargetDir = canonicalPath(harness.targetDir);
+      const canonicalSource = path.join(canonicalPath(sourceDir), skill.name);
+      const relTarget = path.relative(canonicalTargetDir, canonicalSource);
+      const destReal = (() => {
+        if (!existsLstat) return null;
+        try {
+          return fs.realpathSync(destPath);
+        } catch {
+          return null;
+        }
+      })();
+      const wasMaterializedFromHere = Boolean(
+        destReal && replacePaths.has(destReal)
+      );
+
       if (!existsLstat) {
         if (!dryRun) {
-          fs.symlinkSync(skill.sourcePath, destPath, "dir");
+          fs.symlinkSync(relTarget, destPath, "dir");
         }
-        nextManaged[skill.name] = { mode: "symlink" };
+        nextManaged[skill.name] = { mode: "symlink", target: relTarget };
         result.symlinked.push(skill.name);
       } else if (isSourceSymlink) {
-        const currentReal = (() => {
-          try {
-            return fs.realpathSync(destPath);
-          } catch {
-            return null;
-          }
-        })();
-        if (currentReal === skill.sourcePath) {
-          nextManaged[skill.name] = { mode: "symlink" };
+        const currentLink = fs.readlinkSync(destPath);
+        if (destReal === canonicalSource && currentLink === relTarget) {
+          nextManaged[skill.name] = { mode: "symlink", target: relTarget };
           result.unchanged.push(skill.name);
         } else {
           if (!dryRun) {
             fs.unlinkSync(destPath);
-            fs.symlinkSync(skill.sourcePath, destPath, "dir");
+            fs.symlinkSync(relTarget, destPath, "dir");
           }
-          nextManaged[skill.name] = { mode: "symlink" };
+          nextManaged[skill.name] = { mode: "symlink", target: relTarget };
           result.symlinked.push(skill.name);
         }
-      } else if (isManaged || force) {
+      } else if (isManaged || force || wasMaterializedFromHere) {
         if (!dryRun) {
           fs.rmSync(destPath, { recursive: true, force: true });
-          fs.symlinkSync(skill.sourcePath, destPath, "dir");
+          fs.symlinkSync(relTarget, destPath, "dir");
         }
-        nextManaged[skill.name] = { mode: "symlink" };
+        nextManaged[skill.name] = { mode: "symlink", target: relTarget };
         result.symlinked.push(skill.name);
       } else {
         result.skippedUnmanaged.push(skill.name);
@@ -488,7 +591,24 @@ export function inspectHarnessStatus(harness, skills, sourceDir, state) {
       status.missing.push(skill.name);
     } else if (isSymlinkIntoSource(destPath, sourceDir)) {
       if (harness.mode === "symlink") {
-        status.synced.push(skill.name);
+        const canonicalTargetDir = canonicalPath(harness.targetDir);
+        const canonicalSource = path.join(canonicalPath(sourceDir), skill.name);
+        const relTarget = path.relative(canonicalTargetDir, canonicalSource);
+        const currentReal = (() => {
+          try {
+            return fs.realpathSync(destPath);
+          } catch {
+            return null;
+          }
+        })();
+        if (
+          currentReal === canonicalSource &&
+          fs.readlinkSync(destPath) === relTarget
+        ) {
+          status.synced.push(skill.name);
+        } else {
+          status.outdated.push(skill.name);
+        }
       } else {
         status.symlinksToSource.push(skill.name);
       }
@@ -503,6 +623,8 @@ export function inspectHarnessStatus(harness, skills, sourceDir, state) {
         } else {
           status.unmanagedLocal.push(skill.name);
         }
+      } else if (Object.prototype.hasOwnProperty.call(managed, skill.name)) {
+        status.outdated.push(skill.name);
       } else {
         status.unmanagedLocal.push(skill.name);
       }
@@ -670,7 +792,7 @@ export function captureSkills(config, options = {}) {
 }
 
 /**
- * Restore local private skills from localSkillsDir into sourceDir (~/.agents/skills).
+ * Restore local private skills from localSkillsDir into sourceDir (~/.gemini/config/skills).
  */
 export function restoreLocalSkills(config, manifest, options = {}) {
   const { dryRun = false } = options;
@@ -856,30 +978,32 @@ function parseCliArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`skill-sync — 统一管理 ~/.agents/skills、跨机同步清单并一键适配多 Harness (Antigravity / Codex / DeepSeek)
+  console.log(`skill-sync — 以 Antigravity (~/.gemini/config/skills) 为唯一实体来源 (SSOT)，通过相对软链接一键同步多 Harness (Codex / DeepSeek / Claude Code / Cursor)
 
 用法:
   skill-sync [sync] [--dry-run] [--force] [--no-prune] [--harness <name>] [--config <path>]
-      将 ~/.agents/skills 中的 skill 同步到所有已启用的 Harness。
-      Antigravity 默认采用实体复制 (mode: copy)，自动把指向 ~/.agents/skills 的软链接替换为实体目录。
+      以 ~/.gemini/config/skills 作为唯一实体来源：
+      - 若 SSOT 目录中存在指向外部目录的软链接（如 npx skills add 产生），先将其转为实体目录
+      - 执行防自动加载规则校验（manualOnly）
+      - 向 ~/.agents/skills、~/.claude/skills、~/.cursor/skills 等其他 Harness 同步相对软链接
 
   skill-sync status [--harness <name>] [--config <path>]
-      检查各 Harness 的同步状态（已同步 / 需替换的软链接 / 缺失 / 过期 / 本地独立 skill）。
+      检查 SSOT 目录及各 Harness 的同步状态（已同步 / SSOT 内待转实体的软链接 / 缺失 / 过期 / 本地独立 skill）。
 
   skill-sync capture [--dry-run] [--push] [--config <path>]
-      自动读取 ~/.agents/.skill-lock.json 与 ~/.agents/skills/ 现状：
+      自动读取 ~/.gemini/config/skills/ 与 ~/.agents/.skill-lock.json 现状：
       - 外部 repo 的 skill：按仓库记录精确选中的 skill 列表到 skills-manifest.json
       - 本地私有 skill（不在 lockfile 中）：实体备份到 local-skills/（自动排除 .env/密钥/缓存）
       传入 --push 可一键 git commit 并推送到当前远程分支。
 
   skill-sync add <source> [npx skills add 额外参数...] [--push]
-      交互式调用 npx skills add <source> 安装 skill，完成后自动执行 sync + capture。
+      交互式调用 npx skills add <source> 安装 skill，完成后自动执行 sync（转实体到 AGY + 软链接到各 Harness）+ capture。
 
   skill-sync restore [--exact] [--dry-run] [--skip-remote] [--skip-local] [--config <path>]
       换电脑快速恢复：
       - 默认交互式：外部 repo 逐个弹出 npx skills add 交互菜单（先提示上次选过哪些 skill），由你现场勾选
       - 传入 --exact：非交互精确恢复 manifest 中记录的全部外部 skill（适合直接让 AI/脚本一键对齐）
-      - 本地私有 skill：从 local-skills/ 直接还原到 ~/.agents/skills/
+      - 本地私有 skill：从 local-skills/ 直接还原实体到 ~/.gemini/config/skills/
       - 最后自动执行 sync（含防自动加载规则校验）适配全部 Harness。
 
   skill-sync install-bin
@@ -888,12 +1012,23 @@ function printHelp() {
 }
 
 function runSyncCommand(config, options) {
+  if (options.dryRun) {
+    console.log("Mode: DRY RUN (no files will be modified)");
+  }
+
+  const { materialized } = materializeSourceSymlinks(config.sourceDir, {
+    dryRun: options.dryRun,
+  });
+  const replacePaths = new Set(materialized.map((m) => m.previousTarget));
+
   const skills = discoverSkills(config.sourceDir);
   const state = loadState(config.stateFile);
 
   console.log(`Source (SSOT): ${config.sourceDir} (${skills.length} skills)`);
-  if (options.dryRun) {
-    console.log("Mode: DRY RUN (no files will be modified)");
+  if (materialized.length) {
+    console.log(
+      `  Materialized SSOT symlinks -> real dirs (${materialized.length}): ${materialized.map((m) => m.name).join(", ")}`
+    );
   }
 
   const patchedManual = enforceManualOnlyInSource(skills, config.manualOnly, {
@@ -916,10 +1051,13 @@ function runSyncCommand(config, options) {
   }
 
   for (const harness of targets) {
-    const res = syncHarness(harness, skills, config.sourceDir, state, options);
+    const res = syncHarness(harness, skills, config.sourceDir, state, {
+      ...options,
+      replacePaths,
+    });
     console.log(`\n[${res.harness}] (${res.mode}) -> ${res.targetDir}`);
     if (res.mode === "ssot") {
-      console.log(`  SSOT direct read: ${res.unchanged.length} skills ready`);
+      console.log(`  SSOT physical tree: ${res.unchanged.length} skills ready`);
       continue;
     }
     if (res.replacedSymlink.length) {
@@ -955,9 +1093,15 @@ function runSyncCommand(config, options) {
 
 function runStatusCommand(config, options) {
   const skills = discoverSkills(config.sourceDir);
+  const sourceSymlinks = findSourceSymlinks(config.sourceDir);
   const state = loadState(config.stateFile);
 
   console.log(`Source (SSOT): ${config.sourceDir} (${skills.length} skills)`);
+  if (sourceSymlinks.length) {
+    console.log(
+      `  WARN Symlinks in SSOT (will materialize to real dirs on sync) (${sourceSymlinks.length}): ${sourceSymlinks.map((s) => s.name).join(", ")}`
+    );
+  }
 
   const targets = config.harnesses.filter(
     (h) => h.enabled && (!options.harness || h.name === options.harness)
@@ -1097,7 +1241,7 @@ function runRestoreCommand(config, options) {
               item.source,
               "-g",
               "-a",
-              "codex",
+              "antigravity",
               ...(skillList.length ? ["-s", ...skillList] : ["-s", "*"]),
               "-y",
             ]

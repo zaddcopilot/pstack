@@ -9,9 +9,11 @@ import {
   captureSkills,
   discoverSkills,
   enforceManualOnlyInSource,
+  findSourceSymlinks,
   inspectHarnessStatus,
   loadManifest,
   loadState,
+  materializeSourceSymlinks,
   recordManifestSource,
   restoreLocalSkills,
   saveState,
@@ -263,7 +265,7 @@ test("captureSkills splits remote lockfile sources and local private skills whil
   assert.deepEqual(restoreRes2.unchanged, ["a-share-diary", "deep-research"]);
 
   // Removing a local skill from sourceDir prunes it from localSkillsDir on next capture
-  fs.rmSync(path.join(sourceDir, "a-share-diary"));
+  fs.unlinkSync(path.join(sourceDir, "a-share-diary"));
   const cap2 = captureSkills(config, { dryRun: false });
   assert.deepEqual(cap2.localBackup.pruned, ["a-share-diary"]);
   assert.equal(fs.existsSync(path.join(localSkillsDir, "a-share-diary")), false);
@@ -319,6 +321,55 @@ test("recordManifestSource deduplicates entries", () => {
     parsed.sources.map((s) => s.source),
     ["backnotprop/pstack", "vercel-labs/skills"]
   );
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("Antigravity SSOT creates relative symlinks to other harnesses and materializes inbound symlinks", () => {
+  const root = makeTempDir();
+  const agyDir = path.join(root, ".gemini", "config", "skills");
+  const agentsDir = path.join(root, ".agents", "skills");
+  const claudeDir = path.join(root, ".claude", "skills");
+  const stateFile = path.join(root, "state.json");
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.mkdirSync(agentsDir, { recursive: true });
+
+  writeSkill(agyDir, "zd-mode", "---\nname: zd-mode\n---\nzd-mode body.");
+  const installedInAgents = writeSkill(agentsDir, "bro", "---\nname: bro\n---\nbro body.");
+  const inboundRel = path.relative(agyDir, installedInAgents);
+  fs.symlinkSync(inboundRel, path.join(agyDir, "bro"), "dir");
+  writeSkill(agentsDir, "local-only", "---\nname: local-only\n---\nkeep me.");
+
+  assert.equal(findSourceSymlinks(agyDir).length, 1);
+  assert.equal(findSourceSymlinks(agyDir)[0].name, "bro");
+
+  const { materialized } = materializeSourceSymlinks(agyDir, { dryRun: false });
+  assert.equal(materialized.length, 1);
+  assert.equal(fs.lstatSync(path.join(agyDir, "bro")).isSymbolicLink(), false);
+  assert.equal(fs.lstatSync(path.join(agyDir, "bro")).isDirectory(), true);
+
+  const replacePaths = new Set(materialized.map((m) => m.previousTarget));
+  const skills = discoverSkills(agyDir);
+  const state = loadState(stateFile);
+
+  const agentsHarness = { name: "agents", targetDir: agentsDir, mode: "symlink", enabled: true };
+  const claudeHarness = { name: "claude", targetDir: claudeDir, mode: "symlink", enabled: true };
+
+  const resAgents = syncHarness(agentsHarness, skills, agyDir, state, { dryRun: false, replacePaths });
+  const resClaude = syncHarness(claudeHarness, skills, agyDir, state, { dryRun: false, replacePaths });
+  saveState(stateFile, state);
+
+  assert.deepEqual(resAgents.symlinked.sort(), ["bro", "zd-mode"]);
+  assert.deepEqual(resClaude.symlinked.sort(), ["bro", "zd-mode"]);
+
+  const broLink = path.join(agentsDir, "bro");
+  assert.equal(fs.lstatSync(broLink).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(broLink), path.join("..", "..", ".gemini", "config", "skills", "bro"));
+  assert.equal(fs.readFileSync(path.join(broLink, "SKILL.md"), "utf8"), "---\nname: bro\n---\nbro body.");
+
+  const stAgents = inspectHarnessStatus(agentsHarness, skills, agyDir, state);
+  assert.deepEqual(stAgents.synced.sort(), ["bro", "zd-mode"]);
+  assert.deepEqual(stAgents.unmanagedLocal, ["local-only"]);
 
   fs.rmSync(root, { recursive: true, force: true });
 });

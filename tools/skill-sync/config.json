@@ -1,5 +1,5 @@
 {
-  "sourceDir": "~/.agents/skills",
+  "sourceDir": "~/.gemini/config/skills",
   "lockFile": "~/.agents/.skill-lock.json",
   "manifestFile": "./skills-manifest.json",
   "localSkillsDir": "./local-skills",
@@ -10,7 +10,8 @@
       "a-share-daily-market-diary",
       "deep-research",
       "find-skills",
-      "gemini-frontend-design"
+      "gemini-frontend-design",
+      "skill-manager"
     ]
   },
   "excludePatterns": [
@@ -33,23 +34,30 @@
   "harnesses": [
     {
       "name": "antigravity",
-      "description": "Google Antigravity (App / IDE / CLI) — uses real directory copies to avoid symlink boundary blocks",
+      "description": "Google Antigravity (App / IDE / CLI) — SSOT physical skill tree (avoids symlink boundary blocks)",
       "targetDir": "~/.gemini/config/skills",
-      "mode": "copy",
-      "enabled": true
-    },
-    {
-      "name": "codex",
-      "description": "OpenAI Codex / ChatGPT — reads ~/.agents/skills directly (SSOT)",
-      "targetDir": "~/.agents/skills",
       "mode": "ssot",
       "enabled": true
     },
     {
-      "name": "deepseek",
-      "description": "DeepSeek Harness — shares Codex convention (~/.agents/skills)",
+      "name": "agents",
+      "description": "OpenAI Codex / ChatGPT / DeepSeek Harness — relative symlinks to Antigravity SSOT",
       "targetDir": "~/.agents/skills",
-      "mode": "ssot",
+      "mode": "symlink",
+      "enabled": true
+    },
+    {
+      "name": "claude",
+      "description": "Claude Code — relative symlinks to Antigravity SSOT",
+      "targetDir": "~/.claude/skills",
+      "mode": "symlink",
+      "enabled": true
+    },
+    {
+      "name": "cursor",
+      "description": "Cursor — relative symlinks to Antigravity SSOT",
+      "targetDir": "~/.cursor/skills",
+      "mode": "symlink",
       "enabled": true
     }
   ]
