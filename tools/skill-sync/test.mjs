@@ -458,10 +458,25 @@ test("adoptLockfileSkillsIntoSource ingests real dirs from ~/.agents/skills into
   assert.deepEqual(findLockfileStagingSkills(config), []);
   assert.deepEqual(adoptLockfileSkillsIntoSource(config, { dryRun: false }).adopted, []);
 
-  // Re-installing an updated version into ~/.agents/skills replaces the SSOT copy
+  // Re-installing an updated version into ~/.agents/skills:
+  // Without force, existing SSOT dir with different content is protected (skippedConflicts)
   fs.unlinkSync(archLink);
   writeSkill(agentsDir, "architect", "---\nname: architect\n---\narchitect v2");
-  const { adopted: adoptedUpdate } = adoptLockfileSkillsIntoSource(config, { dryRun: false });
+  const conflictRes = adoptLockfileSkillsIntoSource(config, { dryRun: false });
+  assert.deepEqual(conflictRes.adopted, []);
+  assert.deepEqual(
+    conflictRes.skippedConflicts.map((c) => c.name),
+    ["architect"]
+  );
+  assert.equal(
+    fs.readFileSync(path.join(agyDir, "architect", "SKILL.md"), "utf8"),
+    "---\nname: architect\n---\narchitect v1"
+  );
+
+  // With force: true, SSOT copy is replaced atomically
+  const { adopted: adoptedUpdate, skippedConflicts: noConflicts } =
+    adoptLockfileSkillsIntoSource(config, { dryRun: false, force: true });
+  assert.deepEqual(noConflicts, []);
   assert.deepEqual(
     adoptedUpdate.map((a) => ({ name: a.name, action: a.action })),
     [{ name: "architect", action: "updated" }]
@@ -469,6 +484,14 @@ test("adoptLockfileSkillsIntoSource ingests real dirs from ~/.agents/skills into
   assert.equal(
     fs.readFileSync(path.join(agyDir, "architect", "SKILL.md"), "utf8"),
     "---\nname: architect\n---\narchitect v2"
+  );
+
+  // Identical content in staging and SSOT resolves with action: "linked" without needing force
+  const linkedRes = adoptLockfileSkillsIntoSource(config, { dryRun: false });
+  assert.deepEqual(linkedRes.skippedConflicts, []);
+  assert.deepEqual(
+    linkedRes.adopted.map((a) => ({ name: a.name, action: a.action })),
+    [{ name: "architect", action: "linked" }]
   );
 
   fs.rmSync(root, { recursive: true, force: true });
