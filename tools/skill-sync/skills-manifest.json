@@ -1,7 +1,16 @@
 {
   "version": 2,
-  "capturedAt": "2026-12-19T14:39:25.900Z",
+  "capturedAt": "2026-12-25T14:43:38.717Z",
   "sources": [
+    {
+      "source": "anthropics/skills",
+      "sourceUrl": "https://github.com/anthropics/skills.git",
+      "skills": [
+        "frontend-design",
+        "webapp-testing",
+        "xlsx"
+      ]
+    },
     {
       "source": "backnotprop/pstack",
       "sourceUrl": "https://github.com/backnotprop/pstack.git",
@@ -69,6 +78,23 @@
       ]
     },
     {
+      "source": "bahayonghang/drawio-skills",
+      "sourceUrl": "https://github.com/bahayonghang/drawio-skills.git",
+      "skills": [
+        "drawio"
+      ]
+    },
+    {
+      "source": "google-gemini/demolab",
+      "sourceUrl": "https://github.com/google-gemini/demolab.git",
+      "skills": [
+        "deep-research",
+        "gemini-frontend-design",
+        "nano-banana-parallax",
+        "research-visuals"
+      ]
+    },
+    {
       "source": "ibelick/skills",
       "sourceUrl": "https://github.com/ibelick/skills.git",
       "skills": [
@@ -88,12 +114,18 @@
       "skills": [
         "find-skills"
       ]
+    },
+    {
+      "source": "wshobson/agents",
+      "sourceUrl": "https://github.com/wshobson/agents.git",
+      "skills": [
+        "team-composition-patterns"
+      ]
     }
   ],
   "localSkills": [
     "a-share-daily-market-diary",
-    "deep-research",
-    "gemini-frontend-design",
+    "skill-manager",
     "zd-mode"
   ]
 }
