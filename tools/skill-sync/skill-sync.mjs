@@ -380,6 +380,112 @@ export function materializeSourceSymlinks(sourceDir, options = {}) {
   return { materialized };
 }
 
+/**
+ * Find real (non-symlink) skill directories installed by `npx skills add` in the lockfile's
+ * staging directory (e.g. ~/.agents/skills) that are tracked in lockFile and need to be
+ * adopted into sourceDir (SSOT).
+ */
+export function findLockfileStagingSkills(config) {
+  if (!config?.lockFile || !config?.sourceDir) {
+    return [];
+  }
+  const stagingDir = path.join(path.dirname(config.lockFile), "skills");
+  if (!fs.existsSync(stagingDir)) {
+    return [];
+  }
+  if (canonicalPath(stagingDir) === canonicalPath(config.sourceDir)) {
+    return [];
+  }
+
+  const lock = loadLockFile(config.lockFile);
+  const lockSkills = lock.skills || {};
+  const entries = fs
+    .readdirSync(stagingDir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const found = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    if (!Object.prototype.hasOwnProperty.call(lockSkills, entry.name)) {
+      continue;
+    }
+
+    const stagedPath = path.join(stagingDir, entry.name);
+    let lstat;
+    try {
+      lstat = fs.lstatSync(stagedPath);
+    } catch {
+      continue;
+    }
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) continue;
+    if (!fs.existsSync(path.join(stagedPath, "SKILL.md"))) continue;
+
+    found.push({
+      name: entry.name,
+      stagedPath: fs.realpathSync(stagedPath),
+    });
+  }
+
+  return found;
+}
+
+/**
+ * Adopt real skill directories installed by `npx skills add` into ~/.agents/skills
+ * (tracked in ~/.agents/.skill-lock.json) into sourceDir (~/.gemini/config/skills).
+ * Returns adopted items with previousTarget so syncHarness replaces the staging dir
+ * with a relative symlink back to SSOT.
+ */
+export function adoptLockfileSkillsIntoSource(config, options = {}) {
+  const { dryRun = false } = options;
+  const candidates = findLockfileStagingSkills(config);
+  const adopted = [];
+
+  if (candidates.length === 0) {
+    return { adopted };
+  }
+
+  if (!dryRun) {
+    fs.mkdirSync(config.sourceDir, { recursive: true });
+  }
+
+  for (const item of candidates) {
+    const destPath = path.join(config.sourceDir, item.name);
+    const exists = (() => {
+      try {
+        fs.lstatSync(destPath);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+
+    if (!dryRun) {
+      const tmpDir = path.join(
+        config.sourceDir,
+        `.skill-sync-adopt-${item.name}-${process.pid}-${Date.now()}`
+      );
+      try {
+        copyDirFiltered(item.stagedPath, tmpDir);
+        if (exists) {
+          fs.rmSync(destPath, { recursive: true, force: true });
+        }
+        fs.renameSync(tmpDir, destPath);
+      } catch (err) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        throw err;
+      }
+    }
+
+    adopted.push({
+      name: item.name,
+      previousTarget: item.stagedPath,
+      action: exists ? "updated" : "added",
+    });
+  }
+
+  return { adopted };
+}
+
 export function canonicalPath(inputPath) {
   const abs = path.resolve(inputPath);
   try {
@@ -1019,7 +1125,13 @@ function runSyncCommand(config, options) {
   const { materialized } = materializeSourceSymlinks(config.sourceDir, {
     dryRun: options.dryRun,
   });
-  const replacePaths = new Set(materialized.map((m) => m.previousTarget));
+  const { adopted } = adoptLockfileSkillsIntoSource(config, {
+    dryRun: options.dryRun,
+  });
+  const replacePaths = new Set([
+    ...materialized.map((m) => m.previousTarget),
+    ...adopted.map((a) => a.previousTarget),
+  ]);
 
   const skills = discoverSkills(config.sourceDir);
   const state = loadState(config.stateFile);
@@ -1028,6 +1140,11 @@ function runSyncCommand(config, options) {
   if (materialized.length) {
     console.log(
       `  Materialized SSOT symlinks -> real dirs (${materialized.length}): ${materialized.map((m) => m.name).join(", ")}`
+    );
+  }
+  if (adopted.length) {
+    console.log(
+      `  Adopted lockfile skills into SSOT (${adopted.length}): ${adopted.map((a) => a.name).join(", ")}`
     );
   }
 
@@ -1094,12 +1211,18 @@ function runSyncCommand(config, options) {
 function runStatusCommand(config, options) {
   const skills = discoverSkills(config.sourceDir);
   const sourceSymlinks = findSourceSymlinks(config.sourceDir);
+  const stagingSkills = findLockfileStagingSkills(config);
   const state = loadState(config.stateFile);
 
   console.log(`Source (SSOT): ${config.sourceDir} (${skills.length} skills)`);
   if (sourceSymlinks.length) {
     console.log(
       `  WARN Symlinks in SSOT (will materialize to real dirs on sync) (${sourceSymlinks.length}): ${sourceSymlinks.map((s) => s.name).join(", ")}`
+    );
+  }
+  if (stagingSkills.length) {
+    console.log(
+      `  WARN Lockfile skills in staging dir (will adopt into SSOT on sync) (${stagingSkills.length}): ${stagingSkills.map((s) => s.name).join(", ")}`
     );
   }
 
