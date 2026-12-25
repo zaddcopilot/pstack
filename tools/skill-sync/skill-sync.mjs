@@ -380,6 +380,156 @@ export function materializeSourceSymlinks(sourceDir, options = {}) {
   return { materialized };
 }
 
+/**
+ * Find real (non-symlink) skill directories installed by `npx skills add` in the lockfile's
+ * staging directory (e.g. ~/.agents/skills) that are tracked in lockFile and need to be
+ * adopted into sourceDir (SSOT).
+ */
+export function findLockfileStagingSkills(config) {
+  if (!config?.lockFile || !config?.sourceDir) {
+    return [];
+  }
+  const stagingDir = path.join(path.dirname(config.lockFile), "skills");
+  if (!fs.existsSync(stagingDir)) {
+    return [];
+  }
+  if (canonicalPath(stagingDir) === canonicalPath(config.sourceDir)) {
+    return [];
+  }
+
+  const lock = loadLockFile(config.lockFile);
+  const lockSkills = lock.skills || {};
+  const entries = fs
+    .readdirSync(stagingDir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const found = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    if (!Object.prototype.hasOwnProperty.call(lockSkills, entry.name)) {
+      continue;
+    }
+
+    const stagedPath = path.join(stagingDir, entry.name);
+    let lstat;
+    try {
+      lstat = fs.lstatSync(stagedPath);
+    } catch {
+      continue;
+    }
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) continue;
+    if (!fs.existsSync(path.join(stagedPath, "SKILL.md"))) continue;
+
+    found.push({
+      name: entry.name,
+      stagedPath: fs.realpathSync(stagedPath),
+    });
+  }
+
+  return found;
+}
+
+/**
+ * Adopt real skill directories installed by `npx skills add` into ~/.agents/skills
+ * (tracked in ~/.agents/.skill-lock.json) into sourceDir (~/.gemini/config/skills).
+ * - New skills: copied into SSOT (`action: "added"`).
+ * - Existing SSOT dir with identical content: kept as-is (`action: "linked"`), staging dir replaced with symlink.
+ * - Existing SSOT dir with different content: skipped by default (`skippedConflicts`) to avoid overwriting newer
+ *   or skillctl-managed SSOT copies; pass `{ force: true }` to replace atomically via backup-swap (`action: "updated"`).
+ */
+export function adoptLockfileSkillsIntoSource(config, options = {}) {
+  const { dryRun = false, force = false } = options;
+  const candidates = findLockfileStagingSkills(config);
+  const adopted = [];
+  const skippedConflicts = [];
+
+  if (candidates.length === 0) {
+    return { adopted, skippedConflicts };
+  }
+
+  if (!dryRun) {
+    fs.mkdirSync(config.sourceDir, { recursive: true });
+  }
+
+  for (const item of candidates) {
+    const destPath = path.join(config.sourceDir, item.name);
+    const destLstat = (() => {
+      try {
+        return fs.lstatSync(destPath);
+      } catch {
+        return null;
+      }
+    })();
+
+    if (destLstat) {
+      const sameContent =
+        !destLstat.isSymbolicLink() &&
+        destLstat.isDirectory() &&
+        hashDirectory(item.stagedPath) === hashDirectory(destPath);
+
+      if (sameContent) {
+        adopted.push({
+          name: item.name,
+          previousTarget: item.stagedPath,
+          action: "linked",
+        });
+        continue;
+      }
+
+      if (!force) {
+        skippedConflicts.push({
+          name: item.name,
+          stagedPath: item.stagedPath,
+          destPath,
+        });
+        continue;
+      }
+    }
+
+    if (!dryRun) {
+      const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const tmpDir = path.join(
+        config.sourceDir,
+        `.skill-sync-adopt-${item.name}-${nonce}`
+      );
+      const backupDir = path.join(
+        config.sourceDir,
+        `.skill-sync-backup-${item.name}-${nonce}`
+      );
+      let movedToBackup = false;
+      try {
+        copyDirFiltered(item.stagedPath, tmpDir);
+        if (destLstat) {
+          fs.renameSync(destPath, backupDir);
+          movedToBackup = true;
+        }
+        fs.renameSync(tmpDir, destPath);
+        if (movedToBackup) {
+          fs.rmSync(backupDir, { recursive: true, force: true });
+        }
+      } catch (err) {
+        if (movedToBackup && !fs.existsSync(destPath) && fs.existsSync(backupDir)) {
+          try {
+            fs.renameSync(backupDir, destPath);
+          } catch {
+            // best-effort rollback
+          }
+        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        throw err;
+      }
+    }
+
+    adopted.push({
+      name: item.name,
+      previousTarget: item.stagedPath,
+      action: destLstat ? "updated" : "added",
+    });
+  }
+
+  return { adopted, skippedConflicts };
+}
+
 export function canonicalPath(inputPath) {
   const abs = path.resolve(inputPath);
   try {
@@ -1016,18 +1166,83 @@ function runSyncCommand(config, options) {
     console.log("Mode: DRY RUN (no files will be modified)");
   }
 
+  const targets = config.harnesses.filter(
+    (h) => h.enabled && (!options.harness || h.name === options.harness)
+  );
+
+  if (targets.length === 0) {
+    console.error("No matching enabled harnesses found in config.");
+    process.exitCode = 1;
+    return;
+  }
+
   const { materialized } = materializeSourceSymlinks(config.sourceDir, {
     dryRun: options.dryRun,
   });
-  const replacePaths = new Set(materialized.map((m) => m.previousTarget));
 
-  const skills = discoverSkills(config.sourceDir);
+  const stagingDir = config.lockFile
+    ? path.join(path.dirname(config.lockFile), "skills")
+    : null;
+  const stagingHandledByTargets = Boolean(
+    stagingDir &&
+      targets.some(
+        (h) =>
+          h.mode === "symlink" &&
+          canonicalPath(h.targetDir) === canonicalPath(stagingDir)
+      )
+  );
+
+  let adopted = [];
+  let skippedConflicts = [];
+  let skippedStagingBecauseFiltered = [];
+  if (stagingHandledByTargets) {
+    ({ adopted, skippedConflicts } = adoptLockfileSkillsIntoSource(config, {
+      dryRun: options.dryRun,
+      force: options.force,
+    }));
+  } else {
+    skippedStagingBecauseFiltered = findLockfileStagingSkills(config);
+  }
+
+  const replacePaths = new Set([
+    ...materialized.map((m) => m.previousTarget),
+    ...adopted.map((a) => a.previousTarget),
+  ]);
+
+  let skills = discoverSkills(config.sourceDir);
+  if (options.dryRun && adopted.length) {
+    const existingNames = new Set(skills.map((s) => s.name));
+    const virtualAdded = adopted
+      .filter((a) => a.action === "added" && !existingNames.has(a.name))
+      .map((a) => ({ name: a.name, sourcePath: a.previousTarget }));
+    if (virtualAdded.length) {
+      skills = [...skills, ...virtualAdded].sort((a, b) =>
+        a.name.localeCompare(b.name)
+      );
+    }
+  }
+
   const state = loadState(config.stateFile);
 
   console.log(`Source (SSOT): ${config.sourceDir} (${skills.length} skills)`);
   if (materialized.length) {
     console.log(
       `  Materialized SSOT symlinks -> real dirs (${materialized.length}): ${materialized.map((m) => m.name).join(", ")}`
+    );
+  }
+  if (adopted.length) {
+    console.log(
+      `  Adopted lockfile skills into SSOT (${adopted.length}): ${adopted.map((a) => `${a.name} (${a.action})`).join(", ")}`
+    );
+  }
+  if (skippedConflicts.length) {
+    console.log(
+      `  WARN Skipped staging conflicts (SSOT already exists with different content, use --force to overwrite) (${skippedConflicts.length}): ${skippedConflicts.map((c) => c.name).join(", ")}`
+    );
+  }
+  if (skippedStagingBecauseFiltered.length) {
+    console.log(
+      `  Note: Skipped adopting ${skippedStagingBecauseFiltered.length} staging skill(s) because the staging harness is not in the selected targets (run without --harness to adopt): ${skippedStagingBecauseFiltered.map((s) => s.name).join(", ")}`
     );
   }
 
@@ -1038,16 +1253,6 @@ function runSyncCommand(config, options) {
     console.log(
       `Enforced manual-only invocation (${patchedManual.length}): ${patchedManual.join(", ")}`
     );
-  }
-
-  const targets = config.harnesses.filter(
-    (h) => h.enabled && (!options.harness || h.name === options.harness)
-  );
-
-  if (targets.length === 0) {
-    console.error("No matching enabled harnesses found in config.");
-    process.exitCode = 1;
-    return;
   }
 
   for (const harness of targets) {
@@ -1094,12 +1299,18 @@ function runSyncCommand(config, options) {
 function runStatusCommand(config, options) {
   const skills = discoverSkills(config.sourceDir);
   const sourceSymlinks = findSourceSymlinks(config.sourceDir);
+  const stagingSkills = findLockfileStagingSkills(config);
   const state = loadState(config.stateFile);
 
   console.log(`Source (SSOT): ${config.sourceDir} (${skills.length} skills)`);
   if (sourceSymlinks.length) {
     console.log(
       `  WARN Symlinks in SSOT (will materialize to real dirs on sync) (${sourceSymlinks.length}): ${sourceSymlinks.map((s) => s.name).join(", ")}`
+    );
+  }
+  if (stagingSkills.length) {
+    console.log(
+      `  WARN Lockfile skills in staging dir (will adopt into SSOT on sync) (${stagingSkills.length}): ${stagingSkills.map((s) => s.name).join(", ")}`
     );
   }
 

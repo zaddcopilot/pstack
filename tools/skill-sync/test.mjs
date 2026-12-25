@@ -6,9 +6,11 @@ import path from "node:path";
 
 import {
   DEFAULT_EXCLUDE_PATTERNS,
+  adoptLockfileSkillsIntoSource,
   captureSkills,
   discoverSkills,
   enforceManualOnlyInSource,
+  findLockfileStagingSkills,
   findSourceSymlinks,
   inspectHarnessStatus,
   loadManifest,
@@ -370,6 +372,127 @@ test("Antigravity SSOT creates relative symlinks to other harnesses and material
   const stAgents = inspectHarnessStatus(agentsHarness, skills, agyDir, state);
   assert.deepEqual(stAgents.synced.sort(), ["bro", "zd-mode"]);
   assert.deepEqual(stAgents.unmanagedLocal, ["local-only"]);
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("adoptLockfileSkillsIntoSource ingests real dirs from ~/.agents/skills into SSOT and symlinks all harnesses", () => {
+  const root = makeTempDir();
+  const agyDir = path.join(root, ".gemini", "config", "skills");
+  const agentsDir = path.join(root, ".agents", "skills");
+  const claudeDir = path.join(root, ".claude", "skills");
+  const lockFile = path.join(root, ".agents", ".skill-lock.json");
+  const stateFile = path.join(root, "state.json");
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.mkdirSync(agentsDir, { recursive: true });
+
+  // Simulate `npx skills add ... -g -a antigravity` installing real dirs in ~/.agents/skills + lockfile
+  writeSkill(agentsDir, "architect", "---\nname: architect\n---\narchitect v1");
+  writeSkill(agentsDir, "find-skills", "---\nname: find-skills\n---\nfind-skills v1");
+  // Unmanaged local skill NOT in lockfile should be left alone
+  writeSkill(agentsDir, "local-only", "---\nname: local-only\n---\nkeep me");
+
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({
+      version: 3,
+      skills: {
+        architect: { source: "backnotprop/pstack" },
+        "find-skills": { source: "vercel-labs/skills" },
+      },
+    }),
+    "utf8"
+  );
+
+  const config = { sourceDir: agyDir, lockFile };
+
+  // Discovery finds only the two lockfile-tracked real dirs
+  const pending = findLockfileStagingSkills(config);
+  assert.deepEqual(
+    pending.map((p) => p.name),
+    ["architect", "find-skills"]
+  );
+
+  // Dry run leaves filesystem untouched
+  const dryRes = adoptLockfileSkillsIntoSource(config, { dryRun: true });
+  assert.deepEqual(
+    dryRes.adopted.map((a) => a.name),
+    ["architect", "find-skills"]
+  );
+  assert.equal(fs.existsSync(path.join(agyDir, "architect")), false);
+
+  // Real adoption moves/copies into SSOT and returns previousTarget for replacePaths
+  const { adopted } = adoptLockfileSkillsIntoSource(config, { dryRun: false });
+  assert.deepEqual(
+    adopted.map((a) => ({ name: a.name, action: a.action })),
+    [
+      { name: "architect", action: "added" },
+      { name: "find-skills", action: "added" },
+    ]
+  );
+  assert.equal(fs.lstatSync(path.join(agyDir, "architect")).isDirectory(), true);
+  assert.equal(fs.lstatSync(path.join(agyDir, "architect")).isSymbolicLink(), false);
+  assert.equal(fs.existsSync(path.join(agyDir, "local-only")), false);
+
+  const replacePaths = new Set(adopted.map((a) => a.previousTarget));
+  const skills = discoverSkills(agyDir);
+  const state = loadState(stateFile);
+  const agentsHarness = { name: "agents", targetDir: agentsDir, mode: "symlink", enabled: true };
+  const claudeHarness = { name: "claude", targetDir: claudeDir, mode: "symlink", enabled: true };
+
+  const resAgents = syncHarness(agentsHarness, skills, agyDir, state, { dryRun: false, replacePaths });
+  const resClaude = syncHarness(claudeHarness, skills, agyDir, state, { dryRun: false, replacePaths });
+  saveState(stateFile, state);
+
+  assert.deepEqual(resAgents.symlinked.sort(), ["architect", "find-skills"]);
+  assert.deepEqual(resClaude.symlinked.sort(), ["architect", "find-skills"]);
+
+  // ~/.agents/skills/architect is now a relative symlink back to SSOT; local-only is preserved
+  const archLink = path.join(agentsDir, "architect");
+  assert.equal(fs.lstatSync(archLink).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(archLink), path.join("..", "..", ".gemini", "config", "skills", "architect"));
+  assert.equal(fs.lstatSync(path.join(agentsDir, "local-only")).isDirectory(), true);
+  assert.equal(fs.lstatSync(path.join(agentsDir, "local-only")).isSymbolicLink(), false);
+
+  // Idempotent: second call finds nothing to adopt because they are now symlinks
+  assert.deepEqual(findLockfileStagingSkills(config), []);
+  assert.deepEqual(adoptLockfileSkillsIntoSource(config, { dryRun: false }).adopted, []);
+
+  // Re-installing an updated version into ~/.agents/skills:
+  // Without force, existing SSOT dir with different content is protected (skippedConflicts)
+  fs.unlinkSync(archLink);
+  writeSkill(agentsDir, "architect", "---\nname: architect\n---\narchitect v2");
+  const conflictRes = adoptLockfileSkillsIntoSource(config, { dryRun: false });
+  assert.deepEqual(conflictRes.adopted, []);
+  assert.deepEqual(
+    conflictRes.skippedConflicts.map((c) => c.name),
+    ["architect"]
+  );
+  assert.equal(
+    fs.readFileSync(path.join(agyDir, "architect", "SKILL.md"), "utf8"),
+    "---\nname: architect\n---\narchitect v1"
+  );
+
+  // With force: true, SSOT copy is replaced atomically
+  const { adopted: adoptedUpdate, skippedConflicts: noConflicts } =
+    adoptLockfileSkillsIntoSource(config, { dryRun: false, force: true });
+  assert.deepEqual(noConflicts, []);
+  assert.deepEqual(
+    adoptedUpdate.map((a) => ({ name: a.name, action: a.action })),
+    [{ name: "architect", action: "updated" }]
+  );
+  assert.equal(
+    fs.readFileSync(path.join(agyDir, "architect", "SKILL.md"), "utf8"),
+    "---\nname: architect\n---\narchitect v2"
+  );
+
+  // Identical content in staging and SSOT resolves with action: "linked" without needing force
+  const linkedRes = adoptLockfileSkillsIntoSource(config, { dryRun: false });
+  assert.deepEqual(linkedRes.skippedConflicts, []);
+  assert.deepEqual(
+    linkedRes.adopted.map((a) => ({ name: a.name, action: a.action })),
+    [{ name: "architect", action: "linked" }]
+  );
 
   fs.rmSync(root, { recursive: true, force: true });
 });
