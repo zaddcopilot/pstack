@@ -35,14 +35,20 @@ MAX_INLINE_DIFF_BYTES = 120_000
 STATE_START = "<!-- codex-review-state"
 STATE_END = "-->"
 
+# Use ASCII identifier boundaries so Chinese-adjacent tokens (e.g. "采用medium强度", "由Agent审查")
+# are caught while normal English superstrings (e.g. "management") are not false-flagged.
+_B_L = r"(?<![A-Za-z0-9_])"
+_B_R = r"(?![A-Za-z0-9_])"
 SANITIZE_PATTERNS = [
-    re.compile(r"\bcodex\b", re.IGNORECASE),
-    re.compile(r"\bastra\b", re.IGNORECASE),
-    re.compile(r"\bgpt-\d", re.IGNORECASE),
-    re.compile(r"\bantigravity\b", re.IGNORECASE),
-    re.compile(r"\bzd-mode\b", re.IGNORECASE),
-    re.compile(r"\bsession[_ ]?id\b", re.IGNORECASE),
-    re.compile(r"\bmodel_reasoning_effort\b", re.IGNORECASE),
+    re.compile(rf"{_B_L}codex{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}astra{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}gpt-[A-Za-z0-9._-]+", re.IGNORECASE),
+    re.compile(rf"{_B_L}medium{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}agent{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}antigravity{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}zd-mode{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}session[_ ]?id{_B_R}", re.IGNORECASE),
+    re.compile(rf"{_B_L}model_reasoning_effort{_B_R}", re.IGNORECASE),
 ]
 
 
@@ -99,14 +105,12 @@ def resolve_repo_root(path_str: str) -> Path:
 def detect_base_ref(repo: Path, explicit_base: str | None) -> str:
     if explicit_base:
         return explicit_base
-    # 1. Try origin/HEAD symbolic ref
     proc = run_cmd(
         ["git", "-C", str(repo), "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
         check=False,
     )
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
-    # 2. Common base branches
     current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     for candidate in ("poms_feature", "my-custom", "main", "master", "origin/main", "origin/master"):
         if candidate == current:
@@ -127,9 +131,19 @@ def short_sha(sha: str) -> str:
 
 
 def collect_diff_bundle(repo: Path, base_ref: str, head_ref: str) -> dict[str, Any]:
-    log_out = git(repo, "log", "--oneline", f"{base_ref}..{head_ref}", check=False)
-    stat_out = git(repo, "diff", "--stat", f"{base_ref}..{head_ref}", check=False)
-    diff_out = git(repo, "diff", f"{base_ref}..{head_ref}", check=False)
+    # Strictly fail if either commit/ref is unreachable (e.g., after rebase/history rewrite).
+    try:
+        git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}", check=True)
+        git(repo, "rev-parse", "--verify", f"{head_ref}^{{commit}}", check=True)
+        log_out = git(repo, "log", "--oneline", f"{base_ref}..{head_ref}", check=True)
+        stat_out = git(repo, "diff", "--stat", f"{base_ref}..{head_ref}", check=True)
+        diff_out = git(repo, "diff", f"{base_ref}..{head_ref}", check=True)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Failed to collect git diff for {repo} ({base_ref}..{head_ref}). "
+            f"History may have been rewritten; re-establish review baseline.\n{exc}"
+        ) from exc
+
     truncated = False
     if len(diff_out.encode("utf-8")) > MAX_INLINE_DIFF_BYTES:
         truncated = True
@@ -156,14 +170,28 @@ def extract_session_id(combined_output: str) -> str | None:
 
 
 def extract_verdict(review_text: str) -> str:
-    matches = re.findall(r"^\s*VERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED)\s*$", review_text, re.MULTILINE)
-    if matches:
-        return matches[-1]
-    if "CHANGES_REQUESTED" in review_text:
+    """Strictly parse verdict from the last non-empty line only.
+
+    Never auto-approve on missing, malformed, or conflicting verdicts.
+    """
+    non_empty_lines = [ln.strip() for ln in review_text.splitlines() if ln.strip()]
+    if not non_empty_lines:
         return "CHANGES_REQUESTED"
-    if "APPROVE" in review_text:
-        return "APPROVE"
-    return "CHANGES_REQUESTED"
+
+    last_line = non_empty_lines[-1]
+    last_match = re.fullmatch(r"VERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED)", last_line)
+    if not last_match:
+        return "CHANGES_REQUESTED"
+
+    all_verdict_lines = [
+        m.group(1)
+        for ln in non_empty_lines
+        if (m := re.fullmatch(r"VERDICT\s*:\s*(APPROVE|CHANGES_REQUESTED)", ln))
+    ]
+    if len(set(all_verdict_lines)) > 1:
+        return "CHANGES_REQUESTED"
+
+    return last_match.group(1)
 
 
 def delete_codex_session(session_id: str) -> bool:
@@ -183,7 +211,7 @@ def load_record(record_path: Path) -> tuple[dict[str, Any], str]:
     return state, raw
 
 
-def save_record(record_path: Path, state: dict[str, Any], body: str) -> None:
+def save_record(record_path: Path, state: dict[str, Any], body: str, exclusive: bool = False) -> None:
     state_block = f"{STATE_START}\n{json.dumps(state, ensure_ascii=False)}\n{STATE_END}"
     if STATE_START in body:
         new_text = re.sub(
@@ -196,7 +224,41 @@ def save_record(record_path: Path, state: dict[str, Any], body: str) -> None:
     else:
         new_text = f"{state_block}\n\n{body.lstrip()}"
     record_path.parent.mkdir(parents=True, exist_ok=True)
-    record_path.write_text(new_text, encoding="utf-8")
+    if exclusive:
+        with record_path.open("x", encoding="utf-8") as fh:
+            fh.write(new_text)
+    else:
+        record_path.write_text(new_text, encoding="utf-8")
+
+
+def find_active_records_for_scope(project_dir: Path, repo_branch_key: list[tuple[str, str]]) -> list[Path]:
+    if not project_dir.exists():
+        return []
+    active: list[Path] = []
+    target_key = sorted(repo_branch_key)
+    for md in sorted(project_dir.glob("*.md")):
+        try:
+            state, _ = load_record(md)
+        except Exception:
+            continue
+        if state.get("status") not in ("IN_PROGRESS", "PENDING_DECISION"):
+            continue
+        rec_key = sorted((str(Path(r["path"]).resolve()), r.get("branch", "")) for r in state.get("repos", []))
+        if rec_key == target_key:
+            active.append(md)
+    return active
+
+
+def allocate_unique_record_path(project_dir: Path, stem: str) -> Path:
+    candidate = project_dir / f"{stem}.md"
+    if not candidate.exists():
+        return candidate
+    idx = 2
+    while True:
+        candidate = project_dir / f"{stem}_{idx}.md"
+        if not candidate.exists():
+            return candidate
+        idx += 1
 
 
 def prune_old_records(project_dir: Path, keep_days: int, keep_max: int, exclude: Path | None = None) -> list[Path]:
@@ -212,7 +274,6 @@ def prune_old_records(project_dir: Path, keep_days: int, keep_max: int, exclude:
             state, _ = load_record(md)
         except Exception:
             continue
-        # Only prune records that reached APPROVE; protect IN_PROGRESS and PENDING_DECISION
         if state.get("status") != "APPROVE":
             continue
         approved_files.append((md.stat().st_mtime, md))
@@ -229,6 +290,36 @@ def prune_old_records(project_dir: Path, keep_days: int, keep_max: int, exclude:
     return deleted
 
 
+def resolve_base_overrides(unique_repos: list[Path], raw_bases: list[str] | None) -> tuple[dict[str, str], str | None]:
+    name_counts: dict[str, int] = {}
+    for rp in unique_repos:
+        name_counts[rp.name] = name_counts.get(rp.name, 0) + 1
+
+    path_map: dict[str, str] = {}
+    default_base: str | None = None
+    for b in raw_bases or []:
+        if "=" not in b:
+            default_base = b
+            continue
+        k, v = b.split("=", 1)
+        k_path = Path(k).expanduser()
+        matched_by_path = [rp for rp in unique_repos if k_path.is_absolute() and rp == k_path.resolve()]
+        if matched_by_path:
+            path_map[str(matched_by_path[0])] = v
+            continue
+        matched_by_name = [rp for rp in unique_repos if rp.name == k]
+        if len(matched_by_name) > 1:
+            raise RuntimeError(
+                f"Ambiguous --base override '{b}': multiple repos share directory name '{k}'. "
+                f"Use absolute repo path as key: '<abs-path>=<base>'."
+            )
+        if len(matched_by_name) == 1:
+            path_map[str(matched_by_name[0])] = v
+        else:
+            raise RuntimeError(f"--base override key '{k}' does not match any specified --repo.")
+    return path_map, default_base
+
+
 def build_round1_prompt(
     repos_info: list[dict[str, Any]],
     bundles: dict[str, dict[str, Any]],
@@ -236,7 +327,7 @@ def build_round1_prompt(
 ) -> str:
     sections = []
     for info in repos_info:
-        b = bundles[info["name"]]
+        b = bundles[info["path"]]
         sections.append(
             f"### Repo: {info['name']} ({info['path']})\n"
             f"- Range: `{info['base']}..{short_sha(info['head'])}` (branch `{info['branch']}`)\n"
@@ -269,9 +360,9 @@ def build_next_round_prompt(
 ) -> str:
     sections = []
     for info in repos_info:
-        b = inc_bundles[info["name"]]
+        b = inc_bundles[info["path"]]
         sections.append(
-            f"### Repo: {info['name']}\n"
+            f"### Repo: {info['name']} ({info['path']})\n"
             f"- Incremental Range: `{short_sha(info['prev_head'])}..{short_sha(info['head'])}`\n"
             f"- New Commits:\n```\n{b['log']}\n```\n"
             f"- Incremental Diff:\n```diff\n{b['diff']}\n```"
@@ -367,7 +458,6 @@ def check_sanitized(text: str) -> list[str]:
 
 def parse_remote_platform(remote_url: str) -> dict[str, str]:
     url = remote_url.strip()
-    # SSH form: git@host:owner/repo.git or ssh://git@host:port/owner/repo.git
     if url.startswith("git@"):
         host_part, path_part = url.split(":", 1)
         host = host_part.split("@", 1)[1]
@@ -392,10 +482,14 @@ def generate_summary_from_record(state: dict[str, Any], raw_md: str) -> str:
     head_summary = ", ".join(f"{r['name']}@{short_sha(r['head'])}" for r in repos)
     range_summary = ", ".join(f"{r['name']}: `{r['base']}..{short_sha(r['head'])}`" for r in repos)
     status = state.get("status", "IN_PROGRESS")
-    verdict_cn = "通过" if status == "APPROVE" else "待人工裁决"
-    rounds = state.get("round", 1)
+    if status == "APPROVE":
+        verdict_cn = "通过"
+    elif status == "PENDING_DECISION":
+        verdict_cn = "待人工裁决"
+    else:
+        verdict_cn = "审查进行中（未通过）"
+    rounds = int(state.get("round", 1))
 
-    # Extract headings & concise bullets from replies and last review
     replies = re.findall(r"(### \[修改回复 · Round \d+/\d+\].*?)(?=\n### \[|\Z)", raw_md, re.DOTALL)
     reviews = re.findall(r"(### \[Code Review · Round \d+/\d+\].*?)(?=\n### \[|\Z)", raw_md, re.DOTALL)
 
@@ -410,12 +504,16 @@ def generate_summary_from_record(state: dict[str, Any], raw_md: str) -> str:
             rep_lines = [ln.strip() for ln in rep.splitlines()[1:] if ln.strip()]
             for ln in rep_lines[:8]:
                 lines.append(f"  {ln}" if ln.startswith("-") else f"  - {ln}")
-    elif reviews:
+    elif status == "APPROVE" and rounds == 1:
         lines.append("- **审查结论**：首轮审查未发现 P0/P1 阻断项。")
+    elif status == "APPROVE":
+        lines.append("- **审查结论**：已完成多轮审查并通过。")
+    else:
+        lines.append("- **审查结论**：当前存在待处理阻断项，尚未通过。")
 
     if status != "APPROVE" and reviews:
         lines.append("")
-        lines.append("**待人工裁决项（末轮意见摘录）**：")
+        lines.append("**待处理项（末轮意见摘录）**：")
         last_rev_lines = [
             ln for ln in reviews[-1].splitlines()[1:] if not re.match(r"^\s*VERDICT\s*:", ln)
         ]
@@ -427,7 +525,6 @@ def generate_summary_from_record(state: dict[str, Any], raw_md: str) -> str:
 def cmd_start(args: argparse.Namespace) -> int:
     raw_repos = args.repo or ["."]
     repo_paths = [resolve_repo_root(r) for r in raw_repos]
-    # Deduplicate preserving order
     seen: set[Path] = set()
     unique_repos: list[Path] = []
     for rp in repo_paths:
@@ -435,29 +532,22 @@ def cmd_start(args: argparse.Namespace) -> int:
             seen.add(rp)
             unique_repos.append(rp)
 
-    # Parse per-repo base overrides (format: name=base) or single base
-    base_map: dict[str, str] = {}
-    default_base: str | None = None
-    for b in args.base or []:
-        if "=" in b:
-            k, v = b.split("=", 1)
-            base_map[k] = v
-        else:
-            default_base = b
+    base_map, default_base = resolve_base_overrides(unique_repos, args.base)
 
     repos_info: list[dict[str, Any]] = []
     bundles: dict[str, dict[str, Any]] = {}
     for rp in unique_repos:
+        rp_key = str(rp)
         name = rp.name
-        base_ref = detect_base_ref(rp, base_map.get(name, default_base))
+        base_ref = detect_base_ref(rp, base_map.get(rp_key, default_base))
         branch = git(rp, "rev-parse", "--abbrev-ref", "HEAD")
         head_sha = git(rp, "rev-parse", "HEAD")
         merge_base = git(rp, "merge-base", base_ref, "HEAD")
-        bundles[name] = collect_diff_bundle(rp, merge_base, "HEAD")
+        bundles[rp_key] = collect_diff_bundle(rp, merge_base, "HEAD")
         repos_info.append(
             {
                 "name": name,
-                "path": str(rp),
+                "path": rp_key,
                 "branch": branch,
                 "base": base_ref,
                 "base_sha": merge_base,
@@ -478,11 +568,25 @@ def cmd_start(args: argparse.Namespace) -> int:
         project_slug = slugify(common.name or "multi-repo")
         branch_slug = slugify("+".join(f"{r['name']}-{r['branch']}" for r in repos_info))[:80]
 
+    today = dt.date.today().isoformat()
+    log_root = Path(args.log_dir).expanduser().resolve() if args.log_dir else DEFAULT_LOG_ROOT
+    project_dir = log_root / project_slug
+    scope_key = [(r["path"], r["branch"]) for r in repos_info]
+
+    active_records = find_active_records_for_scope(project_dir, scope_key)
+    if active_records and not args.new:
+        raise RuntimeError(
+            f"Unfinished review archive already exists for this scope: {active_records[0]}\n"
+            f"Continue it with `reply` / `next`, or pass --new to create a separate archive without overwriting."
+        )
+
     prompt = build_round1_prompt(repos_info, bundles, args.context or "")
     if args.dry_run:
         print("=== DRY RUN: Round 1 Prompt ===")
         print(prompt)
         return 0
+
+    record_path = allocate_unique_record_path(project_dir, f"{today}_{branch_slug}")
 
     review_text, session_id, _ = run_codex_review("start", cwd, add_dirs, prompt)
     verdict = extract_verdict(review_text)
@@ -491,11 +595,6 @@ def cmd_start(args: argparse.Namespace) -> int:
     session_deleted = False
     if verdict == "APPROVE" and session_id:
         session_deleted = delete_codex_session(session_id)
-
-    today = dt.date.today().isoformat()
-    log_root = Path(args.log_dir).expanduser().resolve() if args.log_dir else DEFAULT_LOG_ROOT
-    project_dir = log_root / project_slug
-    record_path = project_dir / f"{today}_{branch_slug}.md"
 
     state = {
         "status": status,
@@ -510,7 +609,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     head_tag = ", ".join(f"{r['name']}@{short_sha(r['head'])}" for r in repos_info)
     repo_rows = "\n".join(
-        f"- `{r['name']}`: `{r['base']}..{r['branch']}` (HEAD `{short_sha(r['head'])}`)"
+        f"- `{r['name']}` ({r['path']}): `{r['base']}..{r['branch']}` (HEAD `{short_sha(r['head'])}`)"
         for r in repos_info
     )
     md_body = (
@@ -522,7 +621,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         f"### [Code Review · Round 1/{MAX_ROUNDS}] ({head_tag})\n\n"
         f"{review_text}\n"
     )
-    save_record(record_path, state, md_body)
+    save_record(record_path, state, md_body, exclusive=True)
     pruned = prune_old_records(project_dir, args.keep_days, args.keep_max, exclude=record_path)
 
     print(f"RECORD: {record_path}")
@@ -554,7 +653,6 @@ def cmd_reply(args: argparse.Namespace) -> int:
     else:
         raise RuntimeError("Provide --body or --body-file")
 
-    # Refresh current HEAD for display
     heads = []
     for r in state["repos"]:
         cur_head = git(Path(r["path"]), "rev-parse", "HEAD")
@@ -591,18 +689,22 @@ def cmd_next(args: argparse.Namespace) -> int:
             f"Pass --force to run an extra targeted verification round after manual decision."
         )
 
+    # Collect incremental diffs before mutating any state so failures keep original archive intact.
     inc_bundles: dict[str, dict[str, Any]] = {}
+    updated_repos: list[dict[str, Any]] = []
     for r in state["repos"]:
         rp = Path(r["path"])
         prev_head = r["head"]
         new_head = git(rp, "rev-parse", "HEAD")
-        r["prev_head"] = prev_head
-        r["head"] = new_head
-        inc_bundles[r["name"]] = collect_diff_bundle(rp, prev_head, new_head)
+        inc_bundles[r["path"]] = collect_diff_bundle(rp, prev_head, new_head)
+        nr = dict(r)
+        nr["prev_head"] = prev_head
+        nr["head"] = new_head
+        updated_repos.append(nr)
 
     prompt = build_next_round_prompt(
         next_round,
-        state["repos"],
+        updated_repos,
         inc_bundles,
         state.get("last_reply", ""),
         args.context or "",
@@ -625,13 +727,14 @@ def cmd_next(args: argparse.Namespace) -> int:
     else:
         status = "IN_PROGRESS"
 
+    state["repos"] = updated_repos
     state["round"] = next_round
     state["status"] = status
     state["session_id"] = None if session_deleted else (new_sid or session_id)
     state["session_deleted"] = session_deleted
     state["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
 
-    head_tag = ", ".join(f"{r['name']}@{short_sha(r['head'])}" for r in state["repos"])
+    head_tag = ", ".join(f"{r['name']}@{short_sha(r['head'])}" for r in updated_repos)
     append_section = (
         f"\n---\n\n"
         f"### [Code Review · Round {next_round}/{max_rounds}] ({head_tag})\n\n"
@@ -670,20 +773,47 @@ def cmd_next(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_publish_repo_entry(state: dict[str, Any], explicit_repo: str) -> dict[str, Any]:
+    repos = state.get("repos", [])
+    if not repos:
+        raise RuntimeError("No repositories recorded in archive.")
+    if explicit_repo:
+        target_root = str(resolve_repo_root(explicit_repo))
+        for entry in repos:
+            if str(Path(entry["path"]).resolve()) == target_root:
+                return entry
+        raise RuntimeError(
+            f"Repository '{target_root}' does not belong to this review archive. "
+            f"Recorded repos: {[r['path'] for r in repos]}"
+        )
+    if len(repos) == 1:
+        return repos[0]
+    raise RuntimeError("Multi-repo record: pass --repo <path> to specify which repository PR/MR to comment on.")
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     record_path = Path(args.record).expanduser().resolve()
     state, raw_md = load_record(record_path)
 
-    if args.repo:
-        repo_path = resolve_repo_root(args.repo)
-    elif len(state.get("repos", [])) == 1:
-        repo_path = Path(state["repos"][0]["path"])
-    else:
-        raise RuntimeError("Multi-repo record: pass --repo <path> to specify which repository PR/MR to comment on.")
+    status = state.get("status", "IN_PROGRESS")
+    if status == "IN_PROGRESS" and not args.allow_in_progress:
+        raise RuntimeError(
+            "Review is still IN_PROGRESS (unfinished). Finish the loop first, "
+            "or pass --allow-in-progress to explicitly publish an interim summary."
+        )
+
+    repo_entry = resolve_publish_repo_entry(state, args.repo or "")
+    repo_path = Path(repo_entry["path"]).resolve()
+    recorded_branch = repo_entry["branch"]
+    current_branch = git(repo_path, "rev-parse", "--abbrev-ref", "HEAD")
+    if current_branch != recorded_branch and not args.target:
+        raise RuntimeError(
+            f"Current checkout branch '{current_branch}' differs from archived branch '{recorded_branch}'. "
+            f"Switch back to '{recorded_branch}' or explicitly pass --target <pr-or-mr-number>."
+        )
 
     remote_url = git(repo_path, "remote", "get-url", "origin")
     platform_info = parse_remote_platform(remote_url)
-    branch = git(repo_path, "rev-parse", "--abbrev-ref", "HEAD")
 
     if args.body_file:
         summary = Path(args.body_file).expanduser().read_text(encoding="utf-8").strip()
@@ -699,20 +829,38 @@ def cmd_publish(args: argparse.Namespace) -> int:
         print(f"PLATFORM: {platform_info['platform']}")
         print(f"HOST: {platform_info['host']}")
         print(f"REPO: {platform_info['repo_path']}")
-        print(f"BRANCH: {branch}")
-        print(f"TARGET: {args.target or '(auto-detect open PR/MR for branch)'}")
+        print(f"BRANCH: {recorded_branch}")
+        print(f"TARGET: {args.target or '(auto-detect unique open PR/MR for archived branch)'}")
         print("SANITIZATION: PASS")
         print("\n--- SUMMARY PREVIEW ---")
         print(summary)
         return 0
 
     if platform_info["platform"] == "github":
-        cmd = ["gh", "pr", "comment"]
-        if args.target:
-            cmd.append(str(args.target))
-        cmd.extend(["--body-file", "-"])
-        proc = run_cmd(cmd, cwd=repo_path, input_text=summary, check=True)
-        print("PUBLISHED: github")
+        pr_number = args.target
+        if not pr_number:
+            lookup = run_cmd(
+                ["gh", "pr", "list", "--head", recorded_branch, "--state", "open", "--json", "number,url"],
+                cwd=repo_path,
+                check=True,
+            )
+            prs = json.loads(lookup.stdout or "[]")
+            if not prs:
+                raise RuntimeError(f"No open GitHub PR found for archived branch '{recorded_branch}'.")
+            if len(prs) > 1:
+                candidates = ", ".join(f"#{p['number']}" for p in prs)
+                raise RuntimeError(
+                    f"Multiple open GitHub PRs found for branch '{recorded_branch}' ({candidates}); "
+                    f"pass --target <number> explicitly."
+                )
+            pr_number = str(prs[0]["number"])
+        proc = run_cmd(
+            ["gh", "pr", "comment", str(pr_number), "--body-file", "-"],
+            cwd=repo_path,
+            input_text=summary,
+            check=True,
+        )
+        print(f"PUBLISHED: github PR #{pr_number}")
         print(proc.stdout.strip())
         return 0
 
@@ -725,7 +873,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             [
                 "glab",
                 "api",
-                f"projects/{encoded_repo}/merge_requests?state=opened&source_branch={urllib.parse.quote(branch, safe='')}",
+                f"projects/{encoded_repo}/merge_requests?state=opened&source_branch={urllib.parse.quote(recorded_branch, safe='')}",
             ],
             cwd=repo_path,
             env=gl_env,
@@ -733,7 +881,13 @@ def cmd_publish(args: argparse.Namespace) -> int:
         )
         mrs = json.loads(lookup.stdout or "[]")
         if not mrs:
-            raise RuntimeError(f"No open GitLab MR found for branch '{branch}' on {platform_info['host']}")
+            raise RuntimeError(f"No open GitLab MR found for archived branch '{recorded_branch}' on {platform_info['host']}")
+        if len(mrs) > 1:
+            candidates = ", ".join(f"!{m['iid']}" for m in mrs)
+            raise RuntimeError(
+                f"Multiple open GitLab MRs found for branch '{recorded_branch}' ({candidates}); "
+                f"pass --target <iid> explicitly."
+            )
         mr_iid = str(mrs[0]["iid"])
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
@@ -771,11 +925,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser("start", help="Run Round 1 review")
     p_start.add_argument("--repo", action="append", help="Repository path (repeatable for cross-repo)")
-    p_start.add_argument("--base", action="append", help="Base ref (or repo_name=ref)")
+    p_start.add_argument("--base", action="append", help="Base ref (or repo_name=ref / abs_path=ref)")
     p_start.add_argument("--context", default="", help="Runtime env / verification notes")
     p_start.add_argument("--log-dir", default="", help="Override local review archive root dir")
     p_start.add_argument("--keep-days", type=int, default=DEFAULT_KEEP_DAYS)
     p_start.add_argument("--keep-max", type=int, default=DEFAULT_KEEP_MAX)
+    p_start.add_argument("--new", action="store_true", help="Allow starting a separate archive if an unfinished one exists")
     p_start.add_argument("--dry-run", action="store_true")
     p_start.set_defaults(func=cmd_start)
 
@@ -798,8 +953,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub = sub.add_parser("publish", help="Publish sanitized summary to GitHub PR or GitLab MR")
     p_pub.add_argument("--record", required=True, help="Path to local review .md file")
     p_pub.add_argument("--repo", default="", help="Repository path (required for multi-repo)")
-    p_pub.add_argument("--target", default="", help="PR/MR number (optional; auto-detected by branch)")
+    p_pub.add_argument("--target", default="", help="PR/MR number (optional; auto-detected by archived branch)")
     p_pub.add_argument("--body-file", default="", help="Custom summary markdown file")
+    p_pub.add_argument("--allow-in-progress", action="store_true", help="Explicitly allow publishing an unfinished review")
     p_pub.add_argument("--dry-run", action="store_true")
     p_pub.set_defaults(func=cmd_publish)
 
