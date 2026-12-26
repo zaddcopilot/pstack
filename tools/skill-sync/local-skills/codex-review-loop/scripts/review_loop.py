@@ -249,16 +249,19 @@ def find_active_records_for_scope(project_dir: Path, repo_branch_key: list[tuple
     return active
 
 
-def allocate_unique_record_path(project_dir: Path, stem: str) -> Path:
-    candidate = project_dir / f"{stem}.md"
-    if not candidate.exists():
-        return candidate
-    idx = 2
+def allocate_and_reserve_record_path(project_dir: Path, stem: str) -> Path:
+    """Atomically reserve a unique record file path via exclusive create (O_CREAT|O_EXCL)."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    idx = 1
     while True:
-        candidate = project_dir / f"{stem}_{idx}.md"
-        if not candidate.exists():
+        name = f"{stem}.md" if idx == 1 else f"{stem}_{idx}.md"
+        candidate = project_dir / name
+        try:
+            with candidate.open("x", encoding="utf-8") as fh:
+                fh.write("")
             return candidate
-        idx += 1
+        except FileExistsError:
+            idx += 1
 
 
 def prune_old_records(project_dir: Path, keep_days: int, keep_max: int, exclude: Path | None = None) -> list[Path]:
@@ -586,22 +589,27 @@ def cmd_start(args: argparse.Namespace) -> int:
         print(prompt)
         return 0
 
-    record_path = allocate_unique_record_path(project_dir, f"{today}_{branch_slug}")
+    record_path = allocate_and_reserve_record_path(project_dir, f"{today}_{branch_slug}")
+    try:
+        review_text, session_id, _ = run_codex_review("start", cwd, add_dirs, prompt)
+    except Exception:
+        # Remove empty placeholder if review invocation itself failed
+        try:
+            if record_path.exists() and record_path.stat().st_size == 0:
+                record_path.unlink()
+        except OSError:
+            pass
+        raise
 
-    review_text, session_id, _ = run_codex_review("start", cwd, add_dirs, prompt)
     verdict = extract_verdict(review_text)
-
     status = "APPROVE" if verdict == "APPROVE" else "IN_PROGRESS"
-    session_deleted = False
-    if verdict == "APPROVE" and session_id:
-        session_deleted = delete_codex_session(session_id)
 
     state = {
         "status": status,
         "round": 1,
         "max_rounds": MAX_ROUNDS,
-        "session_id": None if session_deleted else session_id,
-        "session_deleted": session_deleted,
+        "session_id": session_id,
+        "session_deleted": False,
         "cwd": str(cwd),
         "repos": repos_info,
         "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -621,7 +629,17 @@ def cmd_start(args: argparse.Namespace) -> int:
         f"### [Code Review · Round 1/{MAX_ROUNDS}] ({head_tag})\n\n"
         f"{review_text}\n"
     )
-    save_record(record_path, state, md_body, exclusive=True)
+    # Persist archive BEFORE deleting session so a write failure never loses session/result.
+    save_record(record_path, state, md_body, exclusive=False)
+
+    session_deleted = False
+    if verdict == "APPROVE" and session_id:
+        session_deleted = delete_codex_session(session_id)
+        if session_deleted:
+            state["session_id"] = None
+            state["session_deleted"] = True
+            save_record(record_path, state, md_body, exclusive=False)
+
     pruned = prune_old_records(project_dir, args.keep_days, args.keep_max, exclude=record_path)
 
     print(f"RECORD: {record_path}")
@@ -718,20 +736,19 @@ def cmd_next(args: argparse.Namespace) -> int:
     review_text, new_sid, _ = run_codex_review("next", cwd, [], prompt, session_id=session_id)
     verdict = extract_verdict(review_text)
 
-    session_deleted = False
     if verdict == "APPROVE":
         status = "APPROVE"
-        session_deleted = delete_codex_session(new_sid or session_id)
     elif next_round >= max_rounds:
         status = "PENDING_DECISION"
     else:
         status = "IN_PROGRESS"
 
+    active_sid = new_sid or session_id
     state["repos"] = updated_repos
     state["round"] = next_round
     state["status"] = status
-    state["session_id"] = None if session_deleted else (new_sid or session_id)
-    state["session_deleted"] = session_deleted
+    state["session_id"] = active_sid
+    state["session_deleted"] = False
     state["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
 
     head_tag = ", ".join(f"{r['name']}@{short_sha(r['head'])}" for r in updated_repos)
@@ -752,7 +769,17 @@ def cmd_next(args: argparse.Namespace) -> int:
         raw_md.rstrip(),
         count=1,
     )
-    save_record(record_path, state, updated_md + "\n" + append_section)
+    final_md = updated_md + "\n" + append_section
+    # Persist archive BEFORE deleting session so write failure never loses session/result.
+    save_record(record_path, state, final_md)
+
+    session_deleted = False
+    if verdict == "APPROVE" and active_sid:
+        session_deleted = delete_codex_session(active_sid)
+        if session_deleted:
+            state["session_id"] = None
+            state["session_deleted"] = True
+            save_record(record_path, state, final_md)
 
     pruned: list[Path] = []
     if status == "APPROVE":
@@ -838,7 +865,21 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     if platform_info["platform"] == "github":
         pr_number = args.target
-        if not pr_number:
+        if pr_number:
+            # Verify explicit PR belongs to the archived source branch before commenting.
+            verify = run_cmd(
+                ["gh", "pr", "view", str(pr_number), "--json", "number,headRefName"],
+                cwd=repo_path,
+                check=True,
+            )
+            pr_meta = json.loads(verify.stdout or "{}")
+            pr_head = pr_meta.get("headRefName", "")
+            if pr_head != recorded_branch:
+                raise RuntimeError(
+                    f"Explicit GitHub PR #{pr_number} head branch '{pr_head}' does not match "
+                    f"archived branch '{recorded_branch}'. Refusing to publish."
+                )
+        else:
             lookup = run_cmd(
                 ["gh", "pr", "list", "--head", recorded_branch, "--state", "open", "--json", "number,url"],
                 cwd=repo_path,
@@ -868,7 +909,22 @@ def cmd_publish(args: argparse.Namespace) -> int:
     gl_env = {"GITLAB_HOST": platform_info["host"]}
     encoded_repo = urllib.parse.quote(platform_info["repo_path"], safe="")
     mr_iid = args.target
-    if not mr_iid:
+    if mr_iid:
+        # Verify explicit MR belongs to this project and archived source branch before commenting.
+        verify = run_cmd(
+            ["glab", "api", f"projects/{encoded_repo}/merge_requests/{mr_iid}"],
+            cwd=repo_path,
+            env=gl_env,
+            check=True,
+        )
+        mr_meta = json.loads(verify.stdout or "{}")
+        mr_branch = mr_meta.get("source_branch", "")
+        if mr_branch != recorded_branch:
+            raise RuntimeError(
+                f"Explicit GitLab MR !{mr_iid} source_branch '{mr_branch}' does not match "
+                f"archived branch '{recorded_branch}'. Refusing to publish."
+            )
+    else:
         lookup = run_cmd(
             [
                 "glab",

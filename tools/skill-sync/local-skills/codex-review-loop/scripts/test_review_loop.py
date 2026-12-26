@@ -214,6 +214,82 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertFalse(p_approved.exists())
             self.assertTrue(p_pending.exists())
 
+    # Round 2 regression tests: explicit target branch mismatch & concurrent start reservation/session order
+    def test_explicit_target_branch_mismatch_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "myrepo"
+            init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:org/myrepo.git"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/branch-a"], check=True, capture_output=True)
+            head = rl.git(repo, "rev-parse", "HEAD")
+
+            rec = tmp_path / "rec.md"
+            state = {
+                "status": "APPROVE",
+                "round": 1,
+                "max_rounds": 3,
+                "session_id": None,
+                "repos": [{"name": "myrepo", "path": str(repo.resolve()), "branch": "feat/branch-a", "base": "main", "head": head}],
+            }
+            rl.save_record(rec, state, "# Record\n\n### [Code Review · Round 1/3]\n\nLGTM\n\nVERDICT: APPROVE\n")
+
+            pub_args = argparse.Namespace(
+                record=str(rec), repo="", target="99", body_file="", allow_in_progress=False, dry_run=False
+            )
+            orig_run_cmd = rl.run_cmd
+            gh_calls: list[list[str]] = []
+
+            def side_effect(cmd: list[str], *a, **kw):
+                if cmd and cmd[0] == "gh":
+                    gh_calls.append(cmd)
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=0, stdout='{"number": 99, "headRefName": "feat/branch-b"}', stderr=""
+                    )
+                return orig_run_cmd(cmd, *a, **kw)
+
+            with mock.patch.object(rl, "run_cmd", side_effect=side_effect):
+                with self.assertRaises(RuntimeError) as ctx:
+                    rl.cmd_publish(pub_args)
+                self.assertIn("does not match archived branch", str(ctx.exception))
+                # Must only call `gh pr view`, never `gh pr comment`
+                self.assertEqual(len(gh_calls), 1)
+                self.assertEqual(gh_calls[0][:3], ["gh", "pr", "view"])
+
+    def test_concurrent_reservation_and_delete_after_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pdir = tmp_path / "proj"
+            p1 = rl.allocate_and_reserve_record_path(pdir, "2026-12-26_feat")
+            p2 = rl.allocate_and_reserve_record_path(pdir, "2026-12-26_feat")
+            self.assertNotEqual(p1, p2)
+            self.assertTrue(p1.exists() and p2.exists())
+
+            # If save_record fails on APPROVE, delete_codex_session must NOT be called
+            repo = tmp_path / "demo"
+            init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/c"], check=True, capture_output=True)
+            (repo / "app.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-am", "chg"], check=True, capture_output=True)
+            args = argparse.Namespace(
+                repo=[str(repo)],
+                base=["main"],
+                context="",
+                log_dir=str(tmp_path / "logs"),
+                keep_days=30,
+                keep_max=30,
+                new=False,
+                dry_run=False,
+            )
+            with mock.patch.object(
+                rl, "run_codex_review", return_value=("LGTM\n\nVERDICT: APPROVE", "sid-keep", "")
+            ), mock.patch.object(
+                rl, "save_record", side_effect=OSError("disk full")
+            ), mock.patch.object(rl, "delete_codex_session") as mock_del:
+                with self.assertRaises(OSError):
+                    rl.cmd_start(args)
+                mock_del.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
