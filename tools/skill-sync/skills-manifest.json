@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "capturedAt": "2026-12-25T14:43:38.717Z",
+  "capturedAt": "2026-12-26T08:49:06.084Z",
   "sources": [
     {
       "source": "anthropics/skills",
@@ -125,6 +125,7 @@
   ],
   "localSkills": [
     "a-share-daily-market-diary",
+    "codex-review-loop",
     "skill-manager",
     "zd-mode"
   ]
