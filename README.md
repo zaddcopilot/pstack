@@ -73,6 +73,9 @@ skill-sync add <owner>/<repo>
 
 # 6. 换电脑恢复：逐个 repo 弹出交互菜单勾选（先提示上次选过的 skill）+ 还原本地私有 skill 到 AGY + 自动软链接到全 Harness
 skill-sync restore
+
+# Codex Cloud 仅恢复 Codex 所需的实体目录
+node tools/skill-sync/skill-sync.mjs restore --non-interactive --target codex
 ```
 
 如需新增其他 Harness 目标目录，编辑 [`tools/skill-sync/config.json`](./tools/skill-sync/config.json) 即可。完整文档见 [`tools/skill-sync/README.md`](./tools/skill-sync/README.md)。

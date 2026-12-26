@@ -1107,6 +1107,13 @@ function parseCliArgs(argv) {
       options.prune = false;
     } else if (arg === "--push") {
       options.push = true;
+    } else if (arg.startsWith("--target=")) {
+      options.target = arg.slice("--target=".length);
+    } else if (arg === "--target") {
+      options.target = args[++i] || "";
+    } else if (arg === "--non-interactive") {
+      options.nonInteractive = true;
+      options.exact = true;
     } else if (arg === "--exact") {
       options.exact = true;
     } else if (arg === "--skip-remote") {
@@ -1124,6 +1131,12 @@ function parseCliArgs(argv) {
     }
   }
 
+  if ((options.target !== undefined || options.nonInteractive) &&
+      (command !== "restore" || options.rest.length || options.harness ||
+       (options.target !== undefined && options.target !== "codex"))) {
+    console.error("Usage: skill-sync restore --non-interactive --target codex");
+    process.exit(1);
+  }
   return { command, options };
 }
 
@@ -1148,6 +1161,10 @@ function printHelp() {
 
   skill-sync add <source> [npx skills add 额外参数...] [--push]
       交互式调用 npx skills add <source> 安装 skill，完成后自动执行 sync（转实体到 AGY + 软链接到各 Harness）+ capture。
+
+  skill-sync restore --non-interactive --target codex [--dry-run] [--skip-remote] [--skip-local]
+      按清单恢复到 ~/.agents/skills，不同步其他 Harness。--target codex 默认非交互。
+      单独使用 --non-interactive 等同于 --exact。
 
   skill-sync restore [--exact] [--dry-run] [--skip-remote] [--skip-local] [--config <path>]
       换电脑快速恢复：
@@ -1414,6 +1431,78 @@ function runAddCommand(config, options) {
   runCaptureCommand(config, { ...options, dryRun: false });
 }
 
+// Cloud restores use a private staging HOME: npx must never adopt or rewrite
+// links managed by the desktop Antigravity sync.
+function restoreCodex(config, manifest, options) {
+  const target = path.join(os.homedir(), ".agents", "skills");
+  const sources = options.skipRemote ? [] : manifest.sources;
+  const local = options.skipLocal ? [] : manifest.localSkills;
+  const names = new Set();
+  const copies = new Map();
+  const downloads = [];
+
+  function select(name, from) {
+    if (typeof name !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name) || names.has(name)) {
+      throw new Error(`Invalid or duplicate skill: ${name}`);
+    }
+    names.add(name);
+    if (from) {
+      const dir = path.join(from, name);
+      if (!fs.existsSync(path.join(dir, "SKILL.md"))) {
+        throw new Error(`Missing skill backup: ${dir}`);
+      }
+      copies.set(name, dir);
+    }
+  }
+
+  for (const { source, skills } of sources) {
+    if (!source || source.startsWith("-") || !Array.isArray(skills) || !skills.length) {
+      throw new Error(`Expected an explicit skill list for ${source}`);
+    }
+    const bundled = source === "backnotprop/pstack";
+    for (const name of skills) {
+      select(name, bundled ? path.resolve(__dirname, "../../skills") : null);
+    }
+    console.log(`${source} (${bundled ? "checkout" : "npx"}): ${skills.join(", ")}`);
+    if (!bundled) downloads.push({ source, skills });
+  }
+  for (const name of local) select(name, config.localSkillsDir);
+  console.log(`Local: ${local.join(", ")}\n[codex] ${names.size} skills -> ${target}`);
+  for (const dir of [path.dirname(target), target, ...Array.from(names, n => path.join(target, n))]) {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error(`Refusing link or non-directory: ${dir}`);
+  }
+  if (options.dryRun || !names.size) return;
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "skill-sync-codex-"));
+  const stage = path.join(home, ".agents", "skills");
+  try {
+    for (const { source, skills } of downloads) {
+      const args = ["-y", "skills@1.12.2", "add", source, "-g", "-a", "codex", "-s", ...skills, "-y"];
+      const proc = spawnSync("npx", args, {
+        cwd: home,
+        env: { ...process.env, HOME: home, GIT_TERMINAL_PROMPT: "0", DISABLE_TELEMETRY: "1" },
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+      if (proc.error) throw proc.error;
+      if (proc.status !== 0) throw new Error(`Install failed: ${source} (${proc.signal || proc.status})`);
+    }
+    for (const [name, from] of copies) copyDirFiltered(from, path.join(stage, name));
+    const selected = Array.from(names, name => ({ name, sourcePath: path.join(stage, name) }));
+    for (const { name, sourcePath } of selected) {
+      if (!fs.existsSync(path.join(sourcePath, "SKILL.md"))) throw new Error(`Missing skill: ${name}`);
+    }
+    enforceManualOnlyInSource(selected, config.manualOnly);
+    const result = restoreLocalSkills(
+      { sourceDir: target, localSkillsDir: stage },
+      { localSkills: [...names] }
+    );
+    console.log(`[codex] restored ${result.restored.length}, updated ${result.updated.length}, unchanged ${result.unchanged.length}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 function runRestoreCommand(config, options) {
   if (!fs.existsSync(config.manifestFile)) {
     console.error(`Manifest file not found: ${config.manifestFile}`);
@@ -1424,6 +1513,16 @@ function runRestoreCommand(config, options) {
   const manifest = loadManifest(config.manifestFile);
   if (options.dryRun) {
     console.log("Mode: DRY RUN (no files will be modified)");
+  }
+
+  if (options.target === "codex") {
+    try {
+      restoreCodex(config, manifest, options);
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+    return;
   }
 
   // 1. Remote sources (interactive per repo)

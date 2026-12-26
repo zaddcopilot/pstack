@@ -54,6 +54,19 @@ skill-sync restore
 skill-sync restore --dry-run
 ```
 
+## Codex Cloud
+
+在云端环境的安装阶段使用包含本工具的 `my-custom` 分支。从仓库根目录运行，预览时在命令末尾加 `--dry-run`。
+
+```bash
+node tools/skill-sync/skill-sync.mjs restore --non-interactive --target codex
+```
+
+- 需要 Node.js、npx 和 Git。按清单选择技能，`backnotprop/pstack` 使用当前检出的 `skills/`，私有技能取自 `local-skills/`。其余来源由 `npx skills@1.12.2` 下载，需要访问 npm 和清单对应的 GitHub 仓库。清单固定技能名称，外部仓库内容随上游更新。
+- 先在临时 HOME 准备并校验所选技能，再按 `manualOnly` 规则处理，最后写入 `~/.agents/skills/`。同名实体目录会被更新，软链接会报错。不会清理清单以外的技能，也不会运行其他 Harness 的同步或写入桌面端锁文件。请在专用环境中使用。
+- `--skip-remote` 跳过所有外部来源（含 pstack），`--skip-local` 跳过私有备份。单独使用 `--non-interactive` 等同于原有的 `--exact`，仍会同步全部 Harness。
+- 更新清单后重新执行安装并重新发布环境，新建任务验证。已经运行的任务保留旧版本。
+
 ## 扩展新的 Harness
 
 编辑 [config.json](./config.json)，在 `harnesses` 数组中添加一项即可：

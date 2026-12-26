@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -495,4 +497,83 @@ test("adoptLockfileSkillsIntoSource ingests real dirs from ~/.agents/skills into
   );
 
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+function codexFixture(t) {
+  const root = makeTempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const target = path.join(home, ".agents", "skills");
+  const manifest = path.join(root, "skills-manifest.json");
+  const config = path.join(root, "config.json");
+  fs.writeFileSync(config, JSON.stringify({ manualOnly: { enabled: true } }));
+  fs.writeFileSync(manifest, JSON.stringify({
+    sources: [{ source: "backnotprop/pstack", skills: ["in-your-own-words"] }],
+    localSkills: ["private"],
+  }));
+  const backup = writeSkill(path.join(root, "local-skills"), "private", "---\nname: private\n---\nhello");
+  const run = (...args) => spawnSync(process.execPath, [
+    fileURLToPath(new URL("./skill-sync.mjs", import.meta.url)),
+    "restore", "--config", config, "--non-interactive", "--target", "codex", ...args,
+  ], { env: { ...process.env, HOME: home, PATH: root }, encoding: "utf8" });
+  return { root, home, target, manifest, backup, run };
+}
+
+test("Codex-only restore previews, updates and leaves other harnesses untouched", (t) => {
+  const { home, target, backup, run } = codexFixture(t);
+  const preview = run("--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(fs.existsSync(home), false);
+  writeSkill(target, "other", "keep");
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(fs.readdirSync(home), [".agents"]);
+  assert.deepEqual(fs.readdirSync(target).sort(), ["in-your-own-words", "other", "private"]);
+  assert.match(run().stdout, /unchanged 2/);
+  fs.appendFileSync(path.join(backup, "SKILL.md"), " updated");
+  assert.match(run("--skip-remote").stdout, /updated 1/);
+  const content = fs.readFileSync(path.join(target, "private/SKILL.md"), "utf8");
+  assert.match(content, /disable-model-invocation: true/);
+  assert.match(content, /hello updated/);
+  assert.equal(fs.readFileSync(path.join(target, "other/SKILL.md"), "utf8"), "keep");
+});
+
+test("Codex-only restore fails before replacing linked or missing skills", (t) => {
+  const { target, backup, run } = codexFixture(t);
+  fs.mkdirSync(target, { recursive: true });
+  const link = path.join(target, "private");
+  fs.symlinkSync(backup, link);
+  assert.notEqual(run().status, 0);
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  fs.unlinkSync(link);
+  fs.unlinkSync(path.join(backup, "SKILL.md"));
+  assert.notEqual(run().status, 0);
+  assert.notEqual(run("--target", "invalid").status, 0);
+  assert.deepEqual(fs.readdirSync(target), []);
+});
+
+test("Codex-only downloads are isolated and incomplete results fail before installation", (t) => {
+  const { root, target, manifest, run } = codexFixture(t);
+  const save = skills => fs.writeFileSync(manifest, JSON.stringify({
+    sources: [{ source: "example/repo", skills }], localSkills: ["private"],
+  }));
+  const npx = path.join(root, "npx");
+  fs.writeFileSync(npx, `#!/bin/sh
+set -eu
+test "$4" = example/repo
+test "$7" = codex
+test "$9" = demo
+test "$GIT_TERMINAL_PROMPT" = 0
+/bin/mkdir -p "$HOME/.agents/skills/demo"
+echo demo > "$HOME/.agents/skills/demo/SKILL.md"
+`, { mode: 0o755 });
+  for (const skills of [[], ["../outside"], ["demo", "missing"]]) {
+    save(skills);
+    assert.notEqual(run().status, 0);
+    assert.equal(fs.existsSync(target), false);
+  }
+  save(["demo"]);
+  const result = run("--skip-local");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(fs.readdirSync(target), ["demo"]);
 });
