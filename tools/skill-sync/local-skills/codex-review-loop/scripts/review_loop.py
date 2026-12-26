@@ -227,8 +227,31 @@ def save_record(record_path: Path, state: dict[str, Any], body: str, exclusive: 
     if exclusive:
         with record_path.open("x", encoding="utf-8") as fh:
             fh.write(new_text)
-    else:
-        record_path.write_text(new_text, encoding="utf-8")
+        return
+
+    # Atomic write via same-directory temp file + os.replace so failures never truncate existing archive.
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=record_path.parent,
+            prefix=f".{record_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(new_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, record_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def find_active_records_for_scope(project_dir: Path, repo_branch_key: list[tuple[str, str]]) -> list[Path]:
@@ -866,18 +889,27 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if platform_info["platform"] == "github":
         pr_number = args.target
         if pr_number:
-            # Verify explicit PR belongs to the archived source branch before commenting.
+            # Verify explicit PR belongs to both the archived source repo and source branch before commenting.
             verify = run_cmd(
-                ["gh", "pr", "view", str(pr_number), "--json", "number,headRefName"],
+                ["gh", "pr", "view", str(pr_number), "--json", "number,headRefName,headRepository,headRepositoryOwner"],
                 cwd=repo_path,
                 check=True,
             )
             pr_meta = json.loads(verify.stdout or "{}")
             pr_head = pr_meta.get("headRefName", "")
+            head_owner = (pr_meta.get("headRepositoryOwner") or {}).get("login", "")
+            head_repo = (pr_meta.get("headRepository") or {}).get("name", "")
+            pr_source_repo = f"{head_owner}/{head_repo}".strip("/").lower()
+            expected_repo = platform_info["repo_path"].lower()
             if pr_head != recorded_branch:
                 raise RuntimeError(
                     f"Explicit GitHub PR #{pr_number} head branch '{pr_head}' does not match "
                     f"archived branch '{recorded_branch}'. Refusing to publish."
+                )
+            if not pr_source_repo or pr_source_repo != expected_repo:
+                raise RuntimeError(
+                    f"Explicit GitHub PR #{pr_number} source repository '{pr_source_repo}' does not match "
+                    f"archived repository '{expected_repo}'. Refusing to publish."
                 )
         else:
             lookup = run_cmd(
@@ -910,7 +942,14 @@ def cmd_publish(args: argparse.Namespace) -> int:
     encoded_repo = urllib.parse.quote(platform_info["repo_path"], safe="")
     mr_iid = args.target
     if mr_iid:
-        # Verify explicit MR belongs to this project and archived source branch before commenting.
+        # Verify explicit MR belongs to this project (source_project_id) and archived source branch before commenting.
+        proj_resp = run_cmd(
+            ["glab", "api", f"projects/{encoded_repo}"],
+            cwd=repo_path,
+            env=gl_env,
+            check=True,
+        )
+        proj_id = json.loads(proj_resp.stdout or "{}").get("id")
         verify = run_cmd(
             ["glab", "api", f"projects/{encoded_repo}/merge_requests/{mr_iid}"],
             cwd=repo_path,
@@ -919,10 +958,16 @@ def cmd_publish(args: argparse.Namespace) -> int:
         )
         mr_meta = json.loads(verify.stdout or "{}")
         mr_branch = mr_meta.get("source_branch", "")
+        mr_source_pid = mr_meta.get("source_project_id")
         if mr_branch != recorded_branch:
             raise RuntimeError(
                 f"Explicit GitLab MR !{mr_iid} source_branch '{mr_branch}' does not match "
                 f"archived branch '{recorded_branch}'. Refusing to publish."
+            )
+        if proj_id is None or mr_source_pid != proj_id:
+            raise RuntimeError(
+                f"Explicit GitLab MR !{mr_iid} source_project_id '{mr_source_pid}' does not match "
+                f"archived project id '{proj_id}'. Refusing to publish."
             )
     else:
         lookup = run_cmd(
