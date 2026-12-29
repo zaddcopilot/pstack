@@ -296,6 +296,32 @@ export function enforceManualOnlyInSource(skills, manualOnlyConfig, options = {}
         );
       }
       patchedYaml = true;
+    } else {
+      const yamlTxt = fs.readFileSync(yamlPath, "utf8");
+      let nextYaml = yamlTxt;
+      if (/^([ \t]*allow_implicit_invocation:[ \t]*)true\b/m.test(yamlTxt)) {
+        nextYaml = yamlTxt.replace(
+          /^([ \t]*allow_implicit_invocation:[ \t]*)true\b/m,
+          "$1false"
+        );
+      } else if (!/^[ \t]*allow_implicit_invocation:/m.test(yamlTxt)) {
+        if (/^policy:[ \t]*$/m.test(yamlTxt)) {
+          nextYaml = yamlTxt.replace(
+            /^policy:[ \t]*$/m,
+            "policy:\n  allow_implicit_invocation: false"
+          );
+        } else {
+          nextYaml =
+            yamlTxt.replace(/\s*$/, "") +
+            "\n\npolicy:\n  allow_implicit_invocation: false\n";
+        }
+      }
+      if (nextYaml !== yamlTxt) {
+        if (!dryRun) {
+          fs.writeFileSync(yamlPath, nextYaml, "utf8");
+        }
+        patchedYaml = true;
+      }
     }
 
     if (patchedMd || patchedYaml) {

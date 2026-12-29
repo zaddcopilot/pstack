@@ -290,18 +290,58 @@ test("enforceManualOnlyInSource patches missing flags and tightens triggers whil
     "exempt-skill",
     "---\nname: exempt-skill\ndescription: test\n---\nBody"
   );
+  writeSkill(
+    sourceDir,
+    "existing-yaml-no-policy",
+    "---\nname: existing-yaml-no-policy\ndescription: test\ndisable-model-invocation: true\n---\nBody",
+    {
+      "agents/openai.yaml": "interface:\n  display_name: Demo\n",
+    }
+  );
+  writeSkill(
+    sourceDir,
+    "existing-yaml-true",
+    "---\nname: existing-yaml-true\ndescription: test\ndisable-model-invocation: true\n---\nBody",
+    {
+      "agents/openai.yaml": "policy:\n  allow_implicit_invocation: true\n",
+    }
+  );
 
   const skills = discoverSkills(sourceDir);
   const patched = enforceManualOnlyInSource(skills, {
     enabled: true,
     exempt: ["exempt-skill"],
   });
-  assert.deepEqual(patched, ["external-skill"]);
+  assert.deepEqual(patched, [
+    "existing-yaml-no-policy",
+    "existing-yaml-true",
+    "external-skill",
+  ]);
 
   const md = fs.readFileSync(path.join(sourceDir, "external-skill", "SKILL.md"), "utf8");
   assert.equal(md.includes("disable-model-invocation: true"), true);
   assert.equal(md.includes("triggers: [user]"), true);
   assert.equal(fs.existsSync(path.join(sourceDir, "external-skill", "agents", "openai.yaml")), true);
+
+  const noPolicyYaml = fs.readFileSync(
+    path.join(sourceDir, "existing-yaml-no-policy", "agents", "openai.yaml"),
+    "utf8"
+  );
+  assert.equal(noPolicyYaml.includes("display_name: Demo"), true);
+  assert.equal(noPolicyYaml.includes("allow_implicit_invocation: false"), true);
+
+  const trueYaml = fs.readFileSync(
+    path.join(sourceDir, "existing-yaml-true", "agents", "openai.yaml"),
+    "utf8"
+  );
+  assert.equal(trueYaml.includes("allow_implicit_invocation: false"), true);
+  assert.equal(trueYaml.includes("allow_implicit_invocation: true"), false);
+
+  // Idempotent second run
+  assert.deepEqual(
+    enforceManualOnlyInSource(skills, { enabled: true, exempt: ["exempt-skill"] }),
+    []
+  );
 
   const exemptMd = fs.readFileSync(path.join(sourceDir, "exempt-skill", "SKILL.md"), "utf8");
   assert.equal(exemptMd.includes("disable-model-invocation"), false);
