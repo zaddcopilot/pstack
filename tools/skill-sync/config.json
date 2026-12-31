@@ -8,6 +8,7 @@
     "enabled": true,
     "exempt": [
       "a-share-daily-market-diary",
+      "a-share-double-limit-down",
       "deep-research",
       "find-skills",
       "gemini-frontend-design",
