@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "capturedAt": "2026-12-25T14:43:38.717Z",
+  "capturedAt": "2026-12-31T10:09:30.746Z",
   "sources": [
     {
       "source": "anthropics/skills",
@@ -109,6 +109,13 @@
       ]
     },
     {
+      "source": "pbakaus/impeccable",
+      "sourceUrl": "https://github.com/pbakaus/impeccable.git",
+      "skills": [
+        "impeccable"
+      ]
+    },
+    {
       "source": "vercel-labs/skills",
       "sourceUrl": "https://github.com/vercel-labs/skills.git",
       "skills": [
@@ -125,6 +132,7 @@
   ],
   "localSkills": [
     "a-share-daily-market-diary",
+    "codex-review-loop",
     "skill-manager",
     "zd-mode"
   ]
