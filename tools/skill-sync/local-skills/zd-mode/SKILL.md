@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # zd-mode
 
-你的轻量级日常研发主控模式：复用 `pstack`、`software-craft-glossary`、`extract-taste` 等高价值子 skill，但砍掉无人值守和高预算带来的过度验证与 token 浪费，把沟通效率与真实质量放在第一位。
+你的轻量级日常研发主控模式：复用 `pstack`、`impeccable`、`software-craft-glossary`、`extract-taste` 等高价值子 skill，但砍掉无人值守和高预算带来的过度验证与 token 浪费，把沟通效率与真实质量放在第一位。
 
 ---
 
@@ -32,6 +32,16 @@ disable-model-invocation: true
 5. **优雅降级（不因缺少某个子 skill 卡住）**：
    - 按需读取当前 Harness 的子 skill 文件（Antigravity 读 `~/.gemini/config/skills/<name>/SKILL.md`，Codex / DeepSeek 读 `~/.agents/skills/<name>/SKILL.md`）。
    - 若某个子 skill 未安装，提示一句名称后直接按本文件核心要点继续执行。
+6. **里程碑收口与无损交接（防超长会话衰减）**：
+   - **仅在以下 2 种节点触发**（普通小改动或单阶段任务不触发，避免刷屏）：
+     1. 一个独立可验证的子目标已闭环（验证通过 / 已提交），且接下来将切入下一个独立大阶段（如“调研 → 编码 → 打包 → 远程部署”）；
+     2. 会话已连续经历多轮复杂排查/改动、上下文明显变重，即将开始新子任务时。
+   - 触发时在回复末尾附一个 **≤ 5 行的交接块**，格式固定为：
+     - `已完成`：<一句话结果 + 实证依据>
+     - `当前状态`：<分支名 @ commit 或未提交改动概要>
+     - `关键文件`：<2~4 个核心文件路径>
+     - `下一步`：<下阶段具体入口/待办>
+   - 末尾补一句轻提示：“已到阶段里程碑，可直接复制上方交接块开新会话或 `/compact` 续跑，也可在此继续。”（只提示，不强行中断。）
 
 ---
 
@@ -91,10 +101,12 @@ disable-model-invocation: true
   3. 如需多视角独立评审，先一句话征询是否开启 subagent。
 
 ### 场景 F：前端体验与视觉审美
-- **路由子 skill**：交互手感/卡顿/信息过载 → `software-craft-glossary`；视觉参考/截图复刻/风格统一 → `extract-taste`（可配合 `gemini-frontend-design`）
+- **路由子 skill**（按新建 / 存量分流，不要混用）：
+  - **新建页面 / 0→1 视觉**：`extract-taste` + `gemini-frontend-design`
+  - **存量页面精修 / 风格统一 / 交互手感**：`impeccable` + `software-craft-glossary`
 - **精简步骤**：
-  1. 遇到“卡顿、手感怪、选项太乱、局部报错崩全页”等反馈，先对照 `software-craft-glossary` 匹配成熟工程解法（如 `optimistic UI`、`progressive disclosure`、`perceived latency`、`graceful degradation`）直接落地，再用大白话说明改了哪几处。
-  2. 有截图/参考站/设计风格需求时，先用 `extract-taste` 抽出色板、字体、留白与交互态规范再写页面。
+  1. **新建页面 / 0→1 视觉**：有截图、参考站或全新页面需求时，先用 `extract-taste` 抽出色板、字体、留白与交互态规范，再配合 `gemini-frontend-design` 落地。
+  2. **存量页面精修 / 风格统一**：面对杂乱老页面、风格不统一或“卡顿、手感怪、信息过载、局部报错崩全页”时，用 `impeccable` 做视觉减法与体检精修（`critique` / `audit` / `distill` / `polish`），并对照 `software-craft-glossary` 匹配成熟工程解法（如 `optimistic UI`、`progressive disclosure`、`perceived latency`、`graceful degradation`）直接落地，再用大白话说明改了哪几处。
 
 ---
 
@@ -110,7 +122,7 @@ disable-model-invocation: true
 | **性能优化** | `principle-explain-the-number`、`architect`、`software-craft-glossary` | 先量单次基线找真实瓶颈，追求结构性大改（不跑 30 遍压测） |
 | **重构与迁移** | `architect`、`principle-subtract-before-you-add`、`principle-minimize-reader-load`、`principle-migrate-callers-then-delete-legacy-apis` | 大刀删冗余、降低阅读负担、迁完调用方顺手删旧 API |
 | **代码审查与体检** | `interrogate`、`blast-radius`、`no-comments` | 审 PR 风险、查影响面、按需做轻量变异测试 / 黄金样本对拍 |
-| **前端体验与视觉** | `software-craft-glossary`、`extract-taste`、`gemini-frontend-design` | 提升交互手感与专业细节；从截图/网页抽取视觉审美规范 |
+| **前端体验与视觉** | 新建：`extract-taste`、`gemini-frontend-design`；存量精修：`impeccable`、`software-craft-glossary` | 0→1 建新页/抽参考风格；老页面去杂乱、统一风格与提升交互手感 |
 | **项目防失忆 / 复盘沉淀** | `create-verification-skill`、`automate-me` | 给长期项目建 30~40 行功能地图防失忆；把反复纠偏沉淀成永久 Skill |
 | **沟通与输出提纯** | `bro`、`unslop` | 直白少废话、去掉 AI 腔与冗长套话 |
 

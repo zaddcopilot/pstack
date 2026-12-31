@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "capturedAt": "2026-12-26T09:00:29.317Z",
+  "capturedAt": "2026-12-31T10:09:30.746Z",
   "sources": [
     {
       "source": "anthropics/skills",
@@ -106,6 +106,13 @@
       "sourceUrl": "https://github.com/Learnmore-smart/software-craft-glossary.git",
       "skills": [
         "software-craft-glossary"
+      ]
+    },
+    {
+      "source": "pbakaus/impeccable",
+      "sourceUrl": "https://github.com/pbakaus/impeccable.git",
+      "skills": [
+        "impeccable"
       ]
     },
     {
